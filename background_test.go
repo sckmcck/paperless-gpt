@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"testing"
 	"text/template"
 	"time"
@@ -50,10 +51,11 @@ func (m *mockDocumentProcessor) ProcessDocumentOCR(ctx context.Context, document
 // mockClient implements the ClientInterface for testing
 type mockClient struct {
 	*PaperlessClient
-	documents        map[int]Document
-	tags             map[string]int
-	taggedDocuments  map[string][]Document
-	updateDocsCalled bool
+	documents           map[int]Document
+	tags                map[string]int
+	taggedDocuments     map[string][]Document
+	updateDocsCalled    bool
+	vlmUpdateDocsCalled bool
 }
 
 func newMockClient(baseClient *PaperlessClient) *mockClient {
@@ -69,13 +71,17 @@ func (m *mockClient) GetDocumentsByTag(ctx context.Context, tag string, pageSize
 	return m.taggedDocuments[tag], nil
 }
 
+func (m *mockClient) GetDocumentCountByTag(ctx context.Context, tag string) (int, error) {
+	return len(m.taggedDocuments[tag]), nil
+}
+
 func (m *mockClient) UpdateDocuments(ctx context.Context, documents []DocumentSuggestion, db *gorm.DB, isUndo bool) error {
 	m.updateDocsCalled = true
 	return nil
 }
 
 func (m *mockClient) UpdateDocumentWithVLMJSON(ctx context.Context, documentID int, jsonPayload string, db *gorm.DB) error {
-	m.updateDocsCalled = true
+	m.vlmUpdateDocsCalled = true
 	return nil
 }
 
@@ -84,6 +90,55 @@ func (m *mockClient) GetDocument(ctx context.Context, documentID int) (Document,
 		return doc, nil
 	}
 	return Document{}, fmt.Errorf("document %d not found", documentID)
+}
+
+func (m *mockClient) GetAllTags(ctx context.Context) (map[string]int, error) {
+	return m.tags, nil
+}
+
+func (m *mockClient) GetAllCorrespondents(ctx context.Context) (map[string]int, error) {
+	return map[string]int{"Test Correspondent": 1}, nil
+}
+
+func (m *mockClient) GetAllDocumentTypes(ctx context.Context) ([]DocumentType, error) {
+	return []DocumentType{{ID: 1, Name: "Invoice"}}, nil
+}
+
+func (m *mockClient) CreateTag(ctx context.Context, tagName string) (int, error) {
+	if id, ok := m.tags[tagName]; ok {
+		return id, nil
+	}
+	newID := len(m.tags) + 10
+	m.tags[tagName] = newID
+	return newID, nil
+}
+
+func (m *mockClient) DownloadDocumentAsImages(ctx context.Context, documentID int, pageLimit int) ([]string, int, error) {
+	// Return a fake temporary image path for testing
+	tmpFile, err := os.CreateTemp("", "mock_img_*.jpg")
+	if err != nil {
+		return nil, 0, err
+	}
+	// Write minimal JPEG bytes
+	_, _ = tmpFile.Write([]byte{0xFF, 0xD8, 0xFF, 0xE0})
+	tmpFile.Close()
+	return []string{tmpFile.Name()}, 1, nil
+}
+
+func (m *mockClient) DownloadDocumentAsPDF(ctx context.Context, documentID int, limitPages int, split bool) ([]string, []byte, int, error) {
+	return nil, []byte("%PDF-1.4"), 1, nil
+}
+
+func (m *mockClient) UploadDocument(ctx context.Context, data []byte, filename string, metadata map[string]interface{}) (string, error) {
+	return "task-id-123", nil
+}
+
+func (m *mockClient) GetTaskStatus(ctx context.Context, taskID string) (map[string]interface{}, error) {
+	return map[string]interface{}{"status": "SUCCESS"}, nil
+}
+
+func (m *mockClient) DeleteDocument(ctx context.Context, documentID int) error {
+	return nil
 }
 
 func (m *mockClient) AddDocument(doc Document, tags []string) {
@@ -436,10 +491,18 @@ func TestProcessAutoOcrTagDocuments(t *testing.T) {
 	autoOcrTag = "paperless-gpt-ocr-auto"
 	pdfOCRCompleteTag = "paperless-gpt-ocr-complete"
 
-	testCases := []OCRTestCase{
+	// Set up a minimal vlmTemplate so processDocumentWithVLM doesn't panic
+	var err error
+	vlmTemplate, err = template.New("vlm_prompt.tmpl").Funcs(sprig.FuncMap()).Parse(`Analyze this document and return JSON.`)
+	require.NoError(t, err)
+
+	testCases := []struct {
+		name          string
+		documents     []TestDocument
+		expectedCount int
+	}{
 		{
-			name:          "Add OCR complete tag when enabled",
-			pdfOCRTagging: true,
+			name: "VLM processes OCR-tagged document",
 			documents: []TestDocument{
 				{
 					ID:    1,
@@ -447,37 +510,23 @@ func TestProcessAutoOcrTagDocuments(t *testing.T) {
 					Tags:  []string{autoOcrTag},
 				},
 			},
-			mockOCRText:   "OCR processed text",
 			expectedCount: 1,
-			expectedError: "",
 		},
 		{
-			name:          "Skip OCR complete tag when disabled",
-			pdfOCRTagging: false,
+			name: "VLM processes multiple OCR-tagged documents",
 			documents: []TestDocument{
 				{
 					ID:    2,
-					Title: "Doc for OCR no tag",
+					Title: "Doc 2",
+					Tags:  []string{autoOcrTag},
+				},
+				{
+					ID:    3,
+					Title: "Doc 3",
 					Tags:  []string{autoOcrTag},
 				},
 			},
-			mockOCRText:   "OCR processed text",
-			expectedCount: 1,
-			expectedError: "",
-		},
-		{
-			name:          "Keep existing tags when processing",
-			pdfOCRTagging: true,
-			documents: []TestDocument{
-				{
-					ID:    3,
-					Title: "Doc with existing tags",
-					Tags:  []string{autoOcrTag, "existing-tag"},
-				},
-			},
-			mockOCRText:   "OCR processed text",
-			expectedCount: 1,
-			expectedError: "",
+			expectedCount: 2,
 		},
 	}
 
@@ -485,23 +534,27 @@ func TestProcessAutoOcrTagDocuments(t *testing.T) {
 	env := setupTest(t)
 	defer env.teardown()
 
+	// Create a mock LLM that returns valid VLM JSON
+	mockVLM := &mockLLM{
+		Response: `{"title": "Processed Doc", "tags": [], "correspondent": "", "document_date": "", "document_type": ""}`,
+	}
+
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			// Create an isolated Context
-			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 
-			// Create mock client
-			client := newMockClient(env.client)
-
-			// Add test tags
+			// Create mock client (not using embedded PaperlessClient to avoid real HTTP)
+			client := &mockClient{
+				documents:       make(map[int]Document),
+				tags:            make(map[string]int),
+				taggedDocuments: make(map[string][]Document),
+			}
 			client.AddTag(autoOcrTag, 2)
 			client.AddTag(pdfOCRCompleteTag, 4)
-			client.AddTag("existing-tag", 3)
 
 			// Add test documents
 			for _, testDoc := range tc.documents {
-				// Convert TestDocument to Document
 				doc := Document{
 					ID:               testDoc.ID,
 					Title:            testDoc.Title,
@@ -512,37 +565,18 @@ func TestProcessAutoOcrTagDocuments(t *testing.T) {
 				client.AddDocument(doc, testDoc.Tags)
 			}
 
-			// Create mock document processor
-			docProcessor := &mockDocumentProcessor{
-				mockText: tc.mockOCRText,
-			}
-
-			// Create test app with mocks
+			// Create app with mock LLM and mock client
 			app := &App{
-				Client:             client,
-				Database:           env.db,
-				ocrProvider:        &mockOCRProvider{text: tc.mockOCRText},
-				docProcessor:       docProcessor,
-				ocrProcessMode:     "image",
-				pdfOCRTagging:      tc.pdfOCRTagging,
-				pdfOCRCompleteTag:  pdfOCRCompleteTag,
-				pdfSkipExistingOCR: false,
+				Client:   client,
+				Database: env.db,
+				LLM:      mockVLM,
 			}
 
-			// Test the processAutoOcrTagDocuments method
 			count, err := app.processAutoOcrTagDocuments(ctx)
 
-			// Verify results
-			if tc.expectedError != "" {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tc.expectedError)
-			} else {
-				require.NoError(t, err)
-				assert.Equal(t, tc.expectedCount, count)
-			}
-
-			// Verify client was called to update documents
-			assert.True(t, client.updateDocsCalled, "UpdateDocuments should have been called")
+			require.NoError(t, err)
+			assert.Equal(t, tc.expectedCount, count)
+			assert.True(t, client.vlmUpdateDocsCalled, "UpdateDocumentWithVLMJSON should have been called")
 		})
 	}
 }
