@@ -94,6 +94,7 @@ var (
 	customFieldTemplate   *template.Template
 	ocrTemplate           *template.Template
 	adhocAnalysisTemplate *template.Template
+	vlmTemplate           *template.Template
 	templateMutex         sync.RWMutex
 
 	// Server-side settings
@@ -602,12 +603,13 @@ func validateOrDefaultEnvVars() {
 		visionLlmProvider != "ollama" &&
 		visionLlmProvider != "mistral" &&
 		visionLlmProvider != "googleai" &&
-		visionLlmProvider != "anthropic" {
+		visionLlmProvider != "anthropic" &&
+		visionLlmProvider != "vlm" {
 
-		log.Fatal("Please set the VISION_LLM_PROVIDER environment variable to 'openai', 'ollama', 'googleai', 'mistral' or 'anthropic'.")
+		log.Fatal("Please set the VISION_LLM_PROVIDER environment variable to 'openai', 'ollama', 'googleai', 'mistral', 'anthropic' or 'vlm'.")
 	}
-	if llmProvider != "openai" && llmProvider != "ollama" && llmProvider != "googleai" && llmProvider != "mistral" && llmProvider != "anthropic" {
-		log.Fatal("Please set the LLM_PROVIDER environment variable to 'openai', 'ollama', 'googleai', 'mistral' or 'anthropic'.")
+	if llmProvider != "openai" && llmProvider != "ollama" && llmProvider != "googleai" && llmProvider != "mistral" && llmProvider != "anthropic" && llmProvider != "vlm" {
+		log.Fatal("Please set the LLM_PROVIDER environment variable to 'openai', 'ollama', 'googleai', 'mistral', 'anthropic' or 'vlm'.")
 	}
 
 	// Validate OCR provider if set
@@ -882,6 +884,10 @@ func loadTemplates() error {
 	if err != nil {
 		return err
 	}
+	vlmTemplate, err = loadTemplate("vlm_prompt.tmpl")
+	if err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -1031,8 +1037,13 @@ func createLLM() (llms.Model, error) {
 
 		// Apply rate limiting with isVision=false
 		return NewRateLimitedLLM(llm, getRateLimitConfig(false)), nil
+	case "vlm":
+		baseURL := os.Getenv("VLM_BASE_URL")
+		model := os.Getenv("VLM_MODEL")
+		apiKey := os.Getenv("VLM_API_KEY")
+		return NewVLMProvider(baseURL, model, apiKey), nil
 	default:
-		return nil, fmt.Errorf("unsupported LLM provider: %s (supported: openai, ollama, mistral, googleai, anthropic)", llmProvider)
+		return nil, fmt.Errorf("unsupported LLM provider: %s (supported: openai, ollama, mistral, googleai, anthropic, vlm)", llmProvider)
 	}
 }
 
@@ -1130,6 +1141,11 @@ func createVisionLLM() (llms.Model, error) {
 
 		// Apply rate limiting with isVision=true
 		return NewRateLimitedLLM(llm, getRateLimitConfig(true)), nil
+	case "vlm":
+		baseURL := os.Getenv("VLM_BASE_URL")
+		model := os.Getenv("VLM_MODEL")
+		apiKey := os.Getenv("VLM_API_KEY")
+		return NewVLMProvider(baseURL, model, apiKey), nil
 	default:
 		log.Infoln("Vision LLM not enabled")
 		return nil, nil

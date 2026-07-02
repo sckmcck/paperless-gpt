@@ -74,6 +74,11 @@ func (m *mockClient) UpdateDocuments(ctx context.Context, documents []DocumentSu
 	return nil
 }
 
+func (m *mockClient) UpdateDocumentWithVLMJSON(ctx context.Context, documentID int, jsonPayload string, db *gorm.DB) error {
+	m.updateDocsCalled = true
+	return nil
+}
+
 func (m *mockClient) GetDocument(ctx context.Context, documentID int) (Document, error) {
 	if doc, exists := m.documents[documentID]; exists {
 		return doc, nil

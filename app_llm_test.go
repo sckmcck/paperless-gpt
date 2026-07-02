@@ -479,6 +479,9 @@ func (m *mockPaperlessClient) GetTaskStatus(ctx context.Context, taskID string) 
 	return nil, nil
 }
 func (m *mockPaperlessClient) DeleteDocument(ctx context.Context, documentID int) error { return nil }
+func (m *mockPaperlessClient) UpdateDocumentWithVLMJSON(ctx context.Context, documentID int, jsonPayload string, db *gorm.DB) error {
+	return nil
+}
 
 func TestGetSuggestedCustomFields(t *testing.T) {
 	// 1. Setup

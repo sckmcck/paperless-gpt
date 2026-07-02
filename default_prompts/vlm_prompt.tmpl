@@ -1,0 +1,21 @@
+Analyze the attached document image(s) and extract the metadata.
+You must return a JSON object with the following fields:
+- "title": A concise, descriptive title for the document.
+- "tags": An array of tags that apply to the document. Prefer choosing from the available tags list below.
+- "correspondent": The sender or recipient/organization of the document. Prefer choosing from the available correspondents list below. If not in the list, extract the correct correspondent name.
+- "document_date": The date of the document in YYYY-MM-DD format.
+- "document_type": The type of the document. Prefer choosing from the available document types list below.
+
+Current date (today) is: {{.Today}}
+Language of the document is likely: {{.Language}}
+
+Available tags:
+{{.AvailableTags | join ", "}}
+
+Available correspondents:
+{{.AvailableCorrespondents | join ", "}}
+
+Available document types:
+{{.AvailableDocumentTypes | join ", "}}
+
+Response MUST be a valid JSON object ONLY. Do not write any explanations, markdown code blocks (such as ```json), or other characters outside the JSON itself.

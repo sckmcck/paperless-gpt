@@ -161,6 +161,13 @@ func (client *PaperlessClient) Do(ctx context.Context, method, path string, body
 
 // GetAllTags retrieves all tags from the Paperless-NGX API
 func (client *PaperlessClient) GetAllTags(ctx context.Context) (map[string]int, error) {
+	type apiTag struct {
+		ID     int    `json:"id"`
+		Name   string `json:"name"`
+		Parent *int   `json:"parent"`
+	}
+	var allTags []apiTag
+
 	tagIDMapping := make(map[string]int)
 	path := "api/tags/"
 
@@ -177,11 +184,8 @@ func (client *PaperlessClient) GetAllTags(ctx context.Context) (map[string]int, 
 		}
 
 		var tagsResponse struct {
-			Results []struct {
-				ID   int    `json:"id"`
-				Name string `json:"name"`
-			} `json:"results"`
-			Next string `json:"next"`
+			Results []apiTag `json:"results"`
+			Next    string   `json:"next"`
 		}
 
 		err = json.NewDecoder(resp.Body).Decode(&tagsResponse)
@@ -191,6 +195,8 @@ func (client *PaperlessClient) GetAllTags(ctx context.Context) (map[string]int, 
 
 		for _, tag := range tagsResponse.Results {
 			tagIDMapping[tag.Name] = tag.ID
+			// Temporarily save parent info by appending to a slice of all tags
+			allTags = append(allTags, tag)
 		}
 
 		// Extract relative path from the Next URL
@@ -211,6 +217,38 @@ func (client *PaperlessClient) GetAllTags(ctx context.Context) (map[string]int, 
 			}
 		} else {
 			path = ""
+		}
+	}
+
+	tagsMap := make(map[int]apiTag)
+	for _, tag := range allTags {
+		tagsMap[tag.ID] = tag
+	}
+
+	var getPath func(id int) string
+	getPath = func(id int) string {
+		tag, exists := tagsMap[id]
+		if !exists {
+			return ""
+		}
+		if tag.Parent == nil {
+			return tag.Name
+		}
+		pPath := getPath(*tag.Parent)
+		if pPath == "" {
+			return tag.Name
+		}
+		return pPath + "/" + tag.Name
+	}
+
+	for _, tag := range allTags {
+		fullPath := getPath(tag.ID)
+		if fullPath != "" {
+			tagIDMapping[fullPath] = tag.ID
+		}
+		// Also support simple name if not already mapped
+		if _, exists := tagIDMapping[tag.Name]; !exists {
+			tagIDMapping[tag.Name] = tag.ID
 		}
 	}
 
@@ -1440,3 +1478,49 @@ func (client *PaperlessClient) UploadDocument(ctx context.Context, pdfData []byt
 	log.Infof("Successfully uploaded document, received task ID: %s", taskID)
 	return taskID, nil
 }
+
+// ParseVLMResponse parses the VLM JSON response into Title, Tags, Correspondent, DocumentDate, and DocumentType
+func ParseVLMResponse(jsonPayload string) (string, []string, string, string, string, error) {
+	cleanJSON := stripReasoning(jsonPayload)
+	cleanJSON = stripMarkdown(cleanJSON)
+
+	type VLMResponse struct {
+		Title         string   `json:"title"`
+		Tags          []string `json:"tags"`
+		Correspondent string   `json:"correspondent"`
+		DocumentDate  string   `json:"document_date"`
+		DocumentType  string   `json:"document_type"`
+	}
+	var vlmResp VLMResponse
+	if err := json.Unmarshal([]byte(cleanJSON), &vlmResp); err != nil {
+		return "", nil, "", "", "", fmt.Errorf("failed to unmarshal VLM JSON: %w. Payload: %s", err, cleanJSON)
+	}
+	return vlmResp.Title, vlmResp.Tags, vlmResp.Correspondent, vlmResp.DocumentDate, vlmResp.DocumentType, nil
+}
+
+// UpdateDocumentWithVLMJSON parses the VLM JSON payload and updates the document in Paperless-ngx
+func (client *PaperlessClient) UpdateDocumentWithVLMJSON(ctx context.Context, documentID int, jsonPayload string, db *gorm.DB) error {
+	title, tags, correspondent, docDate, docType, err := ParseVLMResponse(jsonPayload)
+	if err != nil {
+		return err
+	}
+
+	originalDoc, err := client.GetDocument(ctx, documentID)
+	if err != nil {
+		return fmt.Errorf("failed to fetch original document %d: %w", documentID, err)
+	}
+
+	suggestion := DocumentSuggestion{
+		ID:                     documentID,
+		OriginalDocument:       originalDoc,
+		SuggestedTitle:         title,
+		SuggestedTags:          tags,
+		SuggestedCorrespondent: correspondent,
+		SuggestedCreatedDate:   docDate,
+		SuggestedDocumentType:  docType,
+		RemoveTags:             []string{manualTag, autoTag, autoOcrTag},
+	}
+
+	return client.UpdateDocuments(ctx, []DocumentSuggestion{suggestion}, db, false)
+}
+
