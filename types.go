@@ -85,6 +85,7 @@ type Document struct {
 	OriginalFileName string                `json:"original_file_name"`
 	DocumentTypeName string                `json:"document_type_name"`
 	CustomFields     []CustomFieldResponse `json:"custom_fields"`
+	ImageBytes       [][]byte              `json:"image_bytes"`
 }
 
 // GenerateSuggestionsRequest is the request payload for generating suggestions for /generate-suggestions endpoint
@@ -177,4 +178,17 @@ type ClientInterface interface {
 // DocumentProcessor defines the interface for processing documents with OCR
 type DocumentProcessor interface {
 	ProcessDocumentOCR(ctx context.Context, documentID int, options OCROptions, jobID string) (*ProcessedDocument, error)
+}
+
+type VLMExtractionResult struct {
+	Title         string   `json:"title"`
+	Correspondent string   `json:"correspondent"`
+	DocumentType  string   `json:"document_type"`
+	Tags          []string `json:"tags"`
+	CreatedDate   string   `json:"created_date"`
+}
+
+type Tag struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
 }

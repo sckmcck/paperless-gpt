@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 )
@@ -78,7 +77,7 @@ func StartBackgroundTasks(ctx context.Context, app BackgroundProcessor) {
 	}()
 }
 
-// processAutoTagDocuments handles the background auto-tagging of documents
+// processAutoTagDocuments handles the background auto-tagging of documents using the VLM
 func (app *App) processAutoTagDocuments(ctx context.Context) (int, error) {
 	documents, err := app.Client.GetDocumentsByTag(ctx, autoTag, 25)
 	if err != nil {
@@ -99,7 +98,7 @@ func (app *App) processAutoTagDocuments(ctx context.Context) (int, error) {
 	processedCount := 0
 
 	for _, docSummary := range documents {
-		// Get the full document details, including custom fields
+		// 1. Get the full document details, including custom fields
 		document, err := app.Client.GetDocument(ctx, docSummary.ID)
 		if err != nil {
 			err = fmt.Errorf("error fetching full details for document %d: %w", docSummary.ID, err)
@@ -108,14 +107,9 @@ func (app *App) processAutoTagDocuments(ctx context.Context) (int, error) {
 			continue
 		}
 
-		// Skip documents that have the autoOcrTag
-		if slices.Contains(document.Tags, autoOcrTag) {
-			log.Debugf("Skipping document %d as it has the OCR tag %s", document.ID, autoOcrTag)
-			continue
-		}
-
 		docLogger := documentLogger(document.ID)
-		docLogger.Info("Processing document for auto-tagging")
+
+		docLogger.Info("Processing document for VLM auto-tagging")
 
 		suggestionRequest := GenerateSuggestionsRequest{
 			Documents:              []Document{document},
@@ -127,9 +121,10 @@ func (app *App) processAutoTagDocuments(ctx context.Context) (int, error) {
 			GenerateCustomFields:   settings.CustomFieldsEnable,
 		}
 
+		// This now routes directly to your refactored VLM logic in app_llm.go
 		suggestions, err := app.generateDocumentSuggestions(ctx, suggestionRequest, docLogger)
 		if err != nil {
-			err = fmt.Errorf("error generating suggestions for document %d: %w", document.ID, err)
+			err = fmt.Errorf("error generating VLM suggestions for document %d: %w", document.ID, err)
 			docLogger.Error(err.Error())
 			errs = append(errs, err)
 			continue
@@ -143,7 +138,7 @@ func (app *App) processAutoTagDocuments(ctx context.Context) (int, error) {
 			continue
 		}
 
-		docLogger.Info("Successfully processed document")
+		docLogger.Info("Successfully processed document via VLM")
 		processedCount++
 	}
 

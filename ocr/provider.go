@@ -48,7 +48,7 @@ type Config struct {
 	VisionLLMTemperature *float64
 
 	// Google AI (Gemini) settings
-	GoogleAIAPIKey       string
+	GoogleAIAPIKey         string
 	GoogleAIThinkingBudget *int32
 
 	// Ollama OCR-specific settings
@@ -64,6 +64,7 @@ type Config struct {
 	VisionLLMProvider string
 	VisionLLMModel    string
 	VisionLLMPrompt   string
+	VLMPrompt         string // Optional, for VLM-specific prompt
 
 	// Azure Document Intelligence settings
 	AzureEndpoint            string

@@ -67,6 +67,7 @@ func newLLMProvider(config Config) (*LLMProvider, error) {
 	}
 
 	logger.Info("Successfully initialized LLM OCR provider")
+
 	return &LLMProvider{
 		provider:    config.VisionLLMProvider,
 		model:       config.VisionLLMModel,

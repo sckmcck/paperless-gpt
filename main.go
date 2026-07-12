@@ -84,6 +84,7 @@ var (
 	doclingOCRPipeline            = os.Getenv("DOCLING_OCR_PIPELINE")
 	doclingOCREngine              = os.Getenv("DOCLING_OCR_ENGINE")
 	googleThinkingBudget          *int32 // Will be parsed from GOOGLEAI_THINKING_BUDGET
+	processCompletedTag           = os.Getenv("PROCESS_COMPLETED_TAG")
 
 	// Templates
 	titleTemplate         *template.Template
@@ -94,6 +95,7 @@ var (
 	customFieldTemplate   *template.Template
 	ocrTemplate           *template.Template
 	adhocAnalysisTemplate *template.Template
+	vlmTemplate           *template.Template
 	templateMutex         sync.RWMutex
 
 	// Server-side settings
@@ -216,6 +218,14 @@ func main() {
 
 	ocrPrompt := promptBuffer.String()
 
+	err = vlmTemplate.Execute(&promptBuffer, map[string]interface{}{
+		"Language": getLikelyLanguage(),
+	})
+	if err != nil {
+		log.Fatalf("error executing tag template: %v", err)
+	}
+	vlmPrompt := promptBuffer.String()
+
 	var visionLlmMaxTokens int
 	if maxTokensStr := os.Getenv("VISION_LLM_MAX_TOKENS"); maxTokensStr != "" {
 		if parsed, err := strconv.Atoi(maxTokensStr); err == nil {
@@ -271,6 +281,7 @@ func main() {
 		VisionLLMProvider:        visionLlmProvider,
 		VisionLLMModel:           visionLlmModel,
 		VisionLLMPrompt:          ocrPrompt,
+		VLMPrompt:                vlmPrompt,
 		AzureEndpoint:            azureDocAIEndpoint,
 		AzureAPIKey:              azureDocAIKey,
 		AzureModelID:             azureDocAIModelID,
@@ -585,6 +596,10 @@ func validateOrDefaultEnvVars() {
 		pdfOCRCompleteTag = "paperless-gpt-ocr-complete"
 	}
 
+	if processCompletedTag == "" {
+		processCompletedTag = "paperless-gpt-completed"
+	}
+
 	if paperlessBaseURL == "" {
 		log.Fatal("Please set the PAPERLESS_BASE_URL environment variable.")
 	}
@@ -879,6 +894,11 @@ func loadTemplates() error {
 		return err
 	}
 	adhocAnalysisTemplate, err = loadTemplate("adhoc-analysis_prompt.tmpl")
+	if err != nil {
+		return err
+	}
+
+	vlmTemplate, err = loadTemplate("vlm_extraction_prompt.tmpl")
 	if err != nil {
 		return err
 	}

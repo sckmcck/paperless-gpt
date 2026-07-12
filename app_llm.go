@@ -3,9 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"slices"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -16,522 +17,111 @@ import (
 	"github.com/tmc/langchaingo/llms"
 )
 
-// getSuggestedCorrespondent generates a suggested correspondent for a document using the LLM
-func (app *App) getSuggestedCorrespondent(ctx context.Context, content string, suggestedTitle string, availableCorrespondents []string, correspondentBlackList []string) (string, error) {
-	likelyLanguage := getLikelyLanguage()
-
-	templateMutex.RLock()
-	defer templateMutex.RUnlock()
-
-	// Get available tokens for content
-	templateData := map[string]interface{}{
-		"Language":                likelyLanguage,
-		"AvailableCorrespondents": availableCorrespondents,
-		"BlackList":               correspondentBlackList,
-		"Title":                   suggestedTitle,
-	}
-
-	availableTokens, err := getAvailableTokensForContent(correspondentTemplate, templateData)
-	if err != nil {
-		return "", fmt.Errorf("error calculating available tokens: %v", err)
-	}
-
-	// Truncate content if needed
-	truncatedContent, err := truncateContentByTokens(content, availableTokens)
-	if err != nil {
-		return "", fmt.Errorf("error truncating content: %v", err)
-	}
-
-	// Execute template with truncated content
-	var promptBuffer bytes.Buffer
-	templateData["Content"] = truncatedContent
-	err = correspondentTemplate.Execute(&promptBuffer, templateData)
-	if err != nil {
-		return "", fmt.Errorf("error executing correspondent template: %v", err)
-	}
-
-	prompt := promptBuffer.String()
-	log.Debugf("Correspondent suggestion prompt: %s", prompt)
-
-	completion, err := app.LLM.GenerateContent(ctx, []llms.MessageContent{
-		{
-			Parts: []llms.ContentPart{
-				llms.TextContent{
-					Text: prompt,
-				},
-			},
-			Role: llms.ChatMessageTypeHuman,
-		},
-	})
-	if err != nil {
-		return "", fmt.Errorf("error getting response from LLM: %v", err)
-	}
-
-	response := stripReasoning(strings.TrimSpace(completion.Choices[0].Content))
-	return response, nil
-}
-
-// getSuggestedTags generates suggested tags for a document using the LLM
-func (app *App) getSuggestedTags(
+// extractMetadataWithVLM replaces all individual text prompts with a single multimodal image prompt
+func (app *App) extractMetadataWithVLM(
 	ctx context.Context,
-	content string,
-	suggestedTitle string,
-	availableTags []string,
-	originalTags []string,
-	logger *logrus.Entry) ([]string, error) {
-	likelyLanguage := getLikelyLanguage()
+	images [][]byte,
+	tagsMap map[string]int, // Update based on your Paperless Client return type
+	corrsMap map[string]int, // Update based on your Paperless Client return type
+	types []DocumentType, // Update based on your Paperless Client return type
+	logger *logrus.Entry) (*VLMExtractionResult, error) {
 
-	templateMutex.RLock()
-	defer templateMutex.RUnlock()
+	tags := []MetaItem{}
+	for name, id := range tagsMap {
+		tags = append(tags, MetaItem{name, id})
+	}
 
-	// Remove all paperless-gpt related tags from available tags
-	availableTags = removeTagFromList(availableTags, manualTag)
-	availableTags = removeTagFromList(availableTags, autoTag)
-	availableTags = removeTagFromList(availableTags, autoOcrTag)
+	corrs := []MetaItem{}
+	for name, id := range corrsMap {
+		corrs = append(corrs, MetaItem{name, id})
+	}
 
-	// Get available tokens for content
+	// Inside this function, execute the template:
 	templateData := map[string]interface{}{
-		"Language":       likelyLanguage,
-		"AvailableTags":  availableTags,
-		"OriginalTags":   originalTags,
-		"Title":          suggestedTitle,
-		"CreateNewTags":  createNewTags,
+		"CurrentDate":    time.Now().Format("2006-01-02"),
+		"Tags":           tags,
+		"Correspondents": corrs,
+		"DocumentTypes":  types,
 	}
 
-	availableTokens, err := getAvailableTokensForContent(tagTemplate, templateData)
-	if err != nil {
-		logger.Errorf("Error calculating available tokens: %v", err)
-		return nil, fmt.Errorf("error calculating available tokens: %v", err)
-	}
-
-	// Truncate content if needed
-	truncatedContent, err := truncateContentByTokens(content, availableTokens)
-	if err != nil {
-		logger.Errorf("Error truncating content: %v", err)
-		return nil, fmt.Errorf("error truncating content: %v", err)
-	}
-
-	// Execute template with truncated content
+	// 2. Execute the single VLM template (ensure vlmTemplate is loaded in main.go)
 	var promptBuffer bytes.Buffer
-	templateData["Content"] = truncatedContent
-	err = tagTemplate.Execute(&promptBuffer, templateData)
+	err := vlmTemplate.Execute(&promptBuffer, templateData)
 	if err != nil {
-		logger.Errorf("Error executing tag template: %v", err)
-		return nil, fmt.Errorf("error executing tag template: %v", err)
+		logger.Errorf("Error executing VLM template: %v", err)
+		return nil, fmt.Errorf("error executing VLM template: %v", err)
 	}
 
-	prompt := promptBuffer.String()
-	logger.Debugf("Tag suggestion prompt: %s", prompt)
+	systemPrompt := promptBuffer.String()
+	logger.Debugf("VLM extraction prompt: %s", systemPrompt)
 
+	// 3. Make the Multimodal VLM Call using LangChainGo
+	// 1. Initialize the parts array with just your text prompt
+	parts := []llms.ContentPart{
+		llms.TextContent{
+			Text: systemPrompt,
+		},
+	}
+
+	// 2. Loop through your images and append each one to the parts array
+
+	// Dynamically append each page to the prompt
+	for i, imgBytes := range images {
+		logger.Debugf("Appending page %d to VLM context", i+1)
+
+		// 1. Manually encode the raw image bytes to a base64 string
+		base64Data := base64.StdEncoding.EncodeToString(imgBytes)
+
+		// 2. Format it as a standard Data URI
+		dataURI := fmt.Sprintf("data:image/jpeg;base64,%s", base64Data)
+
+		// 3. Force LangChainGo to use the "image_url" type
+		parts = append(parts, llms.ImageURLContent{
+			URL: dataURI,
+		})
+	}
+
+	// 3. Pass the fully assembled parts array into GenerateContent
 	completion, err := app.LLM.GenerateContent(ctx, []llms.MessageContent{
 		{
-			Parts: []llms.ContentPart{
-				llms.TextContent{
-					Text: prompt,
-				},
-			},
-			Role: llms.ChatMessageTypeHuman,
+			Role:  llms.ChatMessageTypeHuman,
+			Parts: parts,
 		},
 	})
-	if err != nil {
-		logger.Errorf("Error getting response from LLM: %v", err)
-		return nil, fmt.Errorf("error getting response from LLM: %v", err)
-	}
-
-	response := stripReasoning(completion.Choices[0].Content)
-
-	suggestedTags := strings.Split(response, ",")
-	for i, tag := range suggestedTags {
-		suggestedTags[i] = strings.TrimSpace(tag)
-	}
-
-	// append the original tags to the suggested tags
-	suggestedTags = append(suggestedTags, originalTags...)
-	// Remove duplicates
-	slices.Sort(suggestedTags)
-	suggestedTags = slices.Compact(suggestedTags)
-
-	// Filter out tags that are not in the available tags list (unless CREATE_NEW_TAGS is enabled)
-	if createNewTags {
-		// When creating new tags is enabled, keep all non-empty suggested tags
-		filteredTags := []string{}
-		for _, tag := range suggestedTags {
-			if tag != "" {
-				// Use the available tag's casing if it exists
-				matched := false
-				for _, availableTag := range availableTags {
-					if strings.EqualFold(tag, availableTag) {
-						filteredTags = append(filteredTags, availableTag)
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					filteredTags = append(filteredTags, tag)
-				}
-			}
-		}
-		return filteredTags, nil
-	}
-
-	filteredTags := []string{}
-	for _, tag := range suggestedTags {
-		for _, availableTag := range availableTags {
-			if strings.EqualFold(tag, availableTag) {
-				filteredTags = append(filteredTags, availableTag)
-				break
-			}
-		}
-	}
-
-	return filteredTags, nil
-}
-
-// getSuggestedDocumentType generates a suggested document type for a document using the LLM
-func (app *App) getSuggestedDocumentType(
-	ctx context.Context,
-	content string,
-	suggestedTitle string,
-	availableDocumentTypes []string,
-	logger *logrus.Entry) (string, error) {
-	likelyLanguage := getLikelyLanguage()
-
-	templateMutex.RLock()
-	defer templateMutex.RUnlock()
-
-	// Get available tokens for content
-	templateData := map[string]interface{}{
-		"Language":               likelyLanguage,
-		"AvailableDocumentTypes": availableDocumentTypes,
-		"Title":                  suggestedTitle,
-	}
-
-	availableTokens, err := getAvailableTokensForContent(documentTypeTemplate, templateData)
-	if err != nil {
-		logger.Errorf("Error calculating available tokens: %v", err)
-		return "", fmt.Errorf("error calculating available tokens: %v", err)
-	}
-
-	// Truncate content if needed
-	truncatedContent, err := truncateContentByTokens(content, availableTokens)
-	if err != nil {
-		logger.Errorf("Error truncating content: %v", err)
-		return "", fmt.Errorf("error truncating content: %v", err)
-	}
-
-	// Execute template with truncated content
-	var promptBuffer bytes.Buffer
-	templateData["Content"] = truncatedContent
-	err = documentTypeTemplate.Execute(&promptBuffer, templateData)
-	if err != nil {
-		logger.Errorf("Error executing document type template: %v", err)
-		return "", fmt.Errorf("error executing document type template: %v", err)
-	}
-
-	prompt := promptBuffer.String()
-	logger.Debugf("Document type suggestion prompt: %s", prompt)
-
-	completion, err := app.LLM.GenerateContent(ctx, []llms.MessageContent{
-		{
-			Parts: []llms.ContentPart{
-				llms.TextContent{
-					Text: prompt,
-				},
-			},
-			Role: llms.ChatMessageTypeHuman,
-		},
-	})
-	if err != nil {
-		logger.Errorf("Error getting response from LLM: %v", err)
-		return "", fmt.Errorf("error getting response from LLM: %v", err)
-	}
-
-	response := strings.TrimSpace(stripReasoning(completion.Choices[0].Content))
-
-	// Validate that the response is in the available document types list
-	for _, docType := range availableDocumentTypes {
-		if strings.EqualFold(response, docType) {
-			return docType, nil // Return the exact name from available types
-		}
-	}
-
-	// If not found in available types, return empty string
-	if response != "" {
-		logger.Warnf("LLM suggested document type '%s' not found in available types, ignoring", response)
-	}
-	return "", nil
-}
-
-// getSuggestedTitle generates a suggested title for a document using the LLM
-func (app *App) getSuggestedTitle(ctx context.Context, content string, originalTitle string, logger *logrus.Entry) (string, error) {
-	likelyLanguage := getLikelyLanguage()
-
-	templateMutex.RLock()
-	defer templateMutex.RUnlock()
-
-	// Get available tokens for content
-	templateData := map[string]interface{}{
-		"Language": likelyLanguage,
-		"Content":  content,
-		"Title":    originalTitle,
-	}
-
-	availableTokens, err := getAvailableTokensForContent(titleTemplate, templateData)
-	if err != nil {
-		logger.Errorf("Error calculating available tokens: %v", err)
-		return "", fmt.Errorf("error calculating available tokens: %v", err)
-	}
-
-	// Truncate content if needed
-	truncatedContent, err := truncateContentByTokens(content, availableTokens)
-	if err != nil {
-		logger.Errorf("Error truncating content: %v", err)
-		return "", fmt.Errorf("error truncating content: %v", err)
-	}
-
-	// Execute template with truncated content
-	var promptBuffer bytes.Buffer
-	templateData["Content"] = truncatedContent
-	err = titleTemplate.Execute(&promptBuffer, templateData)
 
 	if err != nil {
-		return "", fmt.Errorf("error executing title template: %v", err)
+		logger.Errorf("Error getting response from VLM: %v", err)
+		return nil, fmt.Errorf("error getting response from VLM: %v", err)
 	}
 
-	prompt := promptBuffer.String()
-	logger.Debugf("Title suggestion prompt: %s", prompt)
-
-	completion, err := app.LLM.GenerateContent(ctx, []llms.MessageContent{
-		{
-			Parts: []llms.ContentPart{
-				llms.TextContent{
-					Text: prompt,
-				},
-			},
-			Role: llms.ChatMessageTypeHuman,
-		},
-	})
-	if err != nil {
-		return "", fmt.Errorf("error getting response from LLM: %v", err)
-	}
-	result := stripReasoning(completion.Choices[0].Content)
-	return strings.TrimSpace(strings.Trim(result, "\"")), nil
-}
-
-// getSuggestedCreatedDate generates a suggested createdDate for a document using the LLM
-func (app *App) getSuggestedCreatedDate(ctx context.Context, content string, logger *logrus.Entry) (string, error) {
-	likelyLanguage := getLikelyLanguage()
-
-	templateMutex.RLock()
-	defer templateMutex.RUnlock()
-
-	// Get available tokens for content
-	templateData := map[string]interface{}{
-		"Language": likelyLanguage,
-		"Content":  content,
-		"Today":    getTodayDate(), // must be in YYYY-MM-DD format
-	}
-
-	availableTokens, err := getAvailableTokensForContent(createdDateTemplate, templateData)
-	if err != nil {
-		logger.Errorf("Error calculating available tokens: %v", err)
-		return "", fmt.Errorf("error calculating available tokens: %v", err)
-	}
-
-	// Truncate content if needed
-	truncatedContent, err := truncateContentByTokens(content, availableTokens)
-	if err != nil {
-		logger.Errorf("Error truncating content: %v", err)
-		return "", fmt.Errorf("error truncating content: %v", err)
-	}
-
-	// Execute template with truncated content
-	var promptBuffer bytes.Buffer
-	templateData["Content"] = truncatedContent
-	err = createdDateTemplate.Execute(&promptBuffer, templateData)
-
-	if err != nil {
-		return "", fmt.Errorf("error executing createdDate template: %v", err)
-	}
-
-	prompt := promptBuffer.String()
-	logger.Debugf("CreatedDate suggestion prompt: %s", prompt)
-
-	completion, err := app.LLM.GenerateContent(ctx, []llms.MessageContent{
-		{
-			Parts: []llms.ContentPart{
-				llms.TextContent{
-					Text: prompt,
-				},
-			},
-			Role: llms.ChatMessageTypeHuman,
-		},
-	})
-	if err != nil {
-		return "", fmt.Errorf("error getting response from LLM: %v", err)
-	}
-	result := stripReasoning(completion.Choices[0].Content)
-	return strings.TrimSpace(strings.Trim(result, "\"")), nil
-}
-
-// getSuggestedCustomFields generates suggested custom fields for a document using the LLM
-func (app *App) getSuggestedCustomFields(ctx context.Context, doc Document, selectedFieldIDs []int, logger *logrus.Entry) ([]CustomFieldSuggestion, error) {
-	// Fetch all available custom fields
-	allCustomFields, err := app.Client.GetCustomFields(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("error fetching all custom fields: %v", err)
-	}
-
-	// Filter to get only the selected custom fields
-	var selectedCustomFields []CustomField
-	for _, field := range allCustomFields {
-		for _, selectedID := range selectedFieldIDs {
-			if field.ID == selectedID {
-				selectedCustomFields = append(selectedCustomFields, field)
-				break
-			}
-		}
-	}
-
-	if len(selectedCustomFields) == 0 {
-		return nil, nil // No fields to process
-	}
-
-	// Generate XML for the prompt
-	var xmlBuilder strings.Builder
-	xmlBuilder.WriteString("<custom_fields>\n")
-	for _, field := range selectedCustomFields {
-		xmlBuilder.WriteString(fmt.Sprintf("  <field name=\"%s\" type=\"%s\"></field>\n", field.Name, field.DataType))
-	}
-	xmlBuilder.WriteString("</custom_fields>")
-	customFieldsXML := xmlBuilder.String()
-
-	templateMutex.RLock()
-	defer templateMutex.RUnlock()
-
-	templateData := map[string]interface{}{
-		"Language":        getLikelyLanguage(),
-		"Title":           doc.Title,
-		"CreatedDate":     doc.CreatedDate,
-		"DocumentType":    doc.DocumentTypeName,
-		"CustomFieldsXML": customFieldsXML,
-	}
-
-	availableTokens, err := getAvailableTokensForContent(customFieldTemplate, templateData)
-	if err != nil {
-		return nil, fmt.Errorf("error calculating available tokens for custom fields: %v", err)
-	}
-
-	truncatedContent, err := truncateContentByTokens(doc.Content, availableTokens)
-	if err != nil {
-		return nil, fmt.Errorf("error truncating content for custom fields: %v", err)
-	}
-
-	var promptBuffer bytes.Buffer
-	templateData["Content"] = truncatedContent
-	err = customFieldTemplate.Execute(&promptBuffer, templateData)
-	if err != nil {
-		return nil, fmt.Errorf("error executing custom field template: %v", err)
-	}
-
-	prompt := promptBuffer.String()
-	logger.Debugf("Custom field suggestion prompt: %s", prompt)
-
-	completion, err := app.LLM.GenerateContent(ctx, []llms.MessageContent{
-		{
-			Role: llms.ChatMessageTypeHuman,
-			Parts: []llms.ContentPart{
-				llms.TextContent{Text: prompt},
-			},
-		},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("error getting response from LLM for custom fields: %v", err)
-	}
-
+	// 4. Clean and parse the JSON response
 	response := stripReasoning(completion.Choices[0].Content)
 	response = stripMarkdown(response)
-	logger.Debugf("LLM response for custom fields: %s", response)
+	logger.Debugf("Raw VLM JSON Response: %s", response)
 
-	// Temporary struct to unmarshal LLM response with field name
-	type LLMCustomFieldResponse struct {
-		Field string      `json:"field"`
-		Value interface{} `json:"value"`
-	}
-
-	var llmSuggestedFields []LLMCustomFieldResponse
-	// Handle empty or non-JSON response gracefully
-	if strings.TrimSpace(response) == "" || !strings.HasPrefix(strings.TrimSpace(response), "[") {
-		return []CustomFieldSuggestion{}, nil
-	}
-
-	err = json.Unmarshal([]byte(response), &llmSuggestedFields)
+	var result VLMExtractionResult
+	err = json.Unmarshal([]byte(response), &result)
 	if err != nil {
-		logger.Errorf("Error unmarshalling custom fields JSON from LLM response: %v. Response: %s", err, response)
-		return []CustomFieldSuggestion{}, nil // Return empty slice on parsing error
+		logger.Errorf("Failed to unmarshal VLM JSON: %v. Response was: %s", err, response)
+		return nil, fmt.Errorf("failed to unmarshal JSON: %v", err)
 	}
 
-	// Map field names back to IDs
-	fieldNameIdMap := make(map[string]int)
-	for _, field := range allCustomFields {
-		fieldNameIdMap[field.Name] = field.ID
-	}
-
-	var finalSuggestedFields []CustomFieldSuggestion
-	for _, llmField := range llmSuggestedFields {
-		if id, ok := fieldNameIdMap[llmField.Field]; ok {
-			finalSuggestedFields = append(finalSuggestedFields, CustomFieldSuggestion{
-				ID:    id,
-				Name:  llmField.Field,
-				Value: llmField.Value,
-			})
-		} else {
-			logger.Warnf("LLM returned unknown custom field name '%s', skipping.", llmField.Field)
-		}
-	}
-
-	return finalSuggestedFields, nil
+	return &result, nil
 }
 
-// generateDocumentSuggestions generates suggestions for a set of documents
+type MetaItem struct {
+	Name string
+	ID   int
+}
+
+// generateDocumentSuggestions processes documents using the single-pass VLM workflow
 func (app *App) generateDocumentSuggestions(ctx context.Context, suggestionRequest GenerateSuggestionsRequest, logger *logrus.Entry) ([]DocumentSuggestion, error) {
-	// Fetch all available tags from paperless-ngx
-	availableTagsMap, err := app.Client.GetAllTags(ctx)
+
+	// Fetch available tags. Modify this depending on how your Paperless API client returns them.
+	// We need a map of Name -> ID to pass to the VLM template.
+	_, err := app.Client.GetAllTags(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch available tags: %v", err)
-	}
-
-	// Prepare a list of tag names
-	availableTagNames := make([]string, 0, len(availableTagsMap))
-	for tagName := range availableTagsMap {
-		if tagName == manualTag {
-			continue
-		}
-		availableTagNames = append(availableTagNames, tagName)
-	}
-
-	// Prepare a list of document correspodents
-	availableCorrespondentsMap, err := app.Client.GetAllCorrespondents(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch available correspondents: %v", err)
-	}
-
-	// Prepare a list of correspondent names
-	availableCorrespondentNames := make([]string, 0, len(availableCorrespondentsMap))
-	for correspondentName := range availableCorrespondentsMap {
-		availableCorrespondentNames = append(availableCorrespondentNames, correspondentName)
-	}
-
-	// Fetch all available document types from paperless-ngx
-	availableDocumentTypes, err := app.Client.GetAllDocumentTypes(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch available document types: %v", err)
-	}
-
-	// Prepare a list of document type names
-	availableDocumentTypeNames := make([]string, 0, len(availableDocumentTypes))
-	for _, docType := range availableDocumentTypes {
-		availableDocumentTypeNames = append(availableDocumentTypeNames, docType.Name)
 	}
 
 	documents := suggestionRequest.Documents
@@ -541,6 +131,7 @@ func (app *App) generateDocumentSuggestions(ctx context.Context, suggestionReque
 	var mu sync.Mutex
 	errorsList := make([]error, 0)
 
+	// ... [the for i := range documents loop begins here] ...
 	for i := range documents {
 		wg.Add(1)
 		go func(doc Document) {
@@ -548,163 +139,81 @@ func (app *App) generateDocumentSuggestions(ctx context.Context, suggestionReque
 			documentID := doc.ID
 			docLogger := documentLogger(documentID)
 			startTime := time.Now()
-			docLogger.Printf("Processing Document ID %d...", documentID)
 
-			content := doc.Content
-			suggestedTitle := doc.Title
-			var suggestedTags []string
-			var suggestedCorrespondent string
-			var suggestedDocumentType string
-			var suggestedCreatedDate string
-			var suggestedCustomFields []CustomFieldSuggestion
+			// 1. Download images centrally so both background and UI requests work!
+			docLogger.Printf("Downloading images for Document ID %d via VLM...", documentID)
 
-			if suggestionRequest.GenerateTitles {
-				suggestedTitle, err = app.getSuggestedTitle(ctx, content, suggestedTitle, docLogger)
-				if err != nil {
-					mu.Lock()
-					errorsList = append(errorsList, fmt.Errorf("Document %d: %v", documentID, err))
-					mu.Unlock()
-					docLogger.Errorf("Error processing document %d: %v", documentID, err)
-					return
-				}
+			if err != nil {
+				mu.Lock()
+				errorsList = append(errorsList, fmt.Errorf("Document %d: failed to download images: %v", documentID, err))
+				mu.Unlock()
+				docLogger.Errorf("Error downloading images for document %d: %v", documentID, err)
+				return
 			}
 
-			if suggestionRequest.GenerateTags {
-				suggestedTags, err = app.getSuggestedTags(ctx, content, suggestedTitle, availableTagNames, doc.Tags, docLogger)
-				if err != nil {
-					mu.Lock()
-					errorsList = append(errorsList, fmt.Errorf("Document %d: %v", documentID, err))
-					mu.Unlock()
-					logger.Errorf("Error generating tags for document %d: %v", documentID, err)
-					return
-				}
+			// 1. Download images centrally (Returns a list of temporary file paths)
+			docLogger.Printf("Downloading images for Document ID %d via VLM...", documentID)
+			imagePaths, _, err := app.Client.DownloadDocumentAsImages(ctx, documentID, limitOcrPages)
+			if err != nil {
+				mu.Lock()
+				errorsList = append(errorsList, fmt.Errorf("Document %d: failed to download images: %v", documentID, err))
+				mu.Unlock()
+				docLogger.Errorf("Error downloading images for document %d: %v", documentID, err)
+				return
 			}
 
-			if suggestionRequest.GenerateCorrespondents {
-				suggestedCorrespondent, err = app.getSuggestedCorrespondent(ctx, content, suggestedTitle, availableCorrespondentNames, correspondentBlackList)
-				if err != nil {
-					mu.Lock()
-					errorsList = append(errorsList, fmt.Errorf("Document %d: %v", documentID, err))
-					mu.Unlock()
-					log.Errorf("Error generating correspondents for document %d: %v", documentID, err)
-					return
+			// 2. Read the files into memory and clean up the disk
+			var imageBytes [][]byte
+			for _, path := range imagePaths {
+				data, readErr := os.ReadFile(path)
+				if readErr != nil {
+					docLogger.Errorf("Failed to read image file %s: %v", path, readErr)
+					continue
 				}
+				imageBytes = append(imageBytes, data)
+
+				// CRITICAL: Delete the temp file so your Proxmox drive doesn't fill up!
+				os.Remove(path)
+			}
+			// 3. Prepare the data for the VLM prompt
+			// We fetch the latest metadata fresh for every document process
+			tags, _ := app.Client.GetAllTags(ctx)
+			corrs, _ := app.Client.GetAllCorrespondents(ctx)
+			types, _ := app.Client.GetAllDocumentTypes(ctx)
+			// 3. Execute the single-pass VLM extraction using the loaded bytes
+
+			vlmResult, err := app.extractMetadataWithVLM(ctx, imageBytes, tags, corrs, types, docLogger)
+
+			if err != nil {
+				mu.Lock()
+				errorsList = append(errorsList, fmt.Errorf("Document %d: %v", documentID, err))
+				mu.Unlock()
+				docLogger.Errorf("Error processing document %d: %v", documentID, err)
+				return // <--- CRITICAL: Make sure this return is here so it doesn't crash on the next line!
 			}
 
-			if suggestionRequest.GenerateDocumentTypes {
-				if len(availableDocumentTypeNames) == 0 {
-					docLogger.Debug("Document type generation is enabled, but no document types are available in paperless-ngx.")
-				} else {
-					suggestedDocumentType, err = app.getSuggestedDocumentType(ctx, content, suggestedTitle, availableDocumentTypeNames, docLogger)
-					if err != nil {
-						mu.Lock()
-						errorsList = append(errorsList, fmt.Errorf("Document %d: %v", documentID, err))
-						mu.Unlock()
-						log.Errorf("Error generating document type for document %d: %v", documentID, err)
-						return
-					}
-				}
-			}
-
-			if suggestionRequest.GenerateCreatedDate {
-				suggestedCreatedDate, err = app.getSuggestedCreatedDate(ctx, content, docLogger)
-				if err != nil {
-					mu.Lock()
-					errorsList = append(errorsList, fmt.Errorf("Document %d: %v", documentID, err))
-					mu.Unlock()
-					log.Errorf("Error generating createdDate for document %d: %v", documentID, err)
-					return
-				}
-			}
-
-			if suggestionRequest.GenerateCustomFields {
-				settingsMutex.RLock()
-				selectedIDs := settings.CustomFieldsSelectedIDs
-				settingsMutex.RUnlock()
-
-				if len(selectedIDs) == 0 {
-					log.Warnf("Custom field generation is enabled, but no custom fields are selected in the settings. Please select at least one custom field for this feature to work.")
-				} else {
-					suggestedCustomFields, err = app.getSuggestedCustomFields(ctx, doc, selectedIDs, docLogger)
-					if err != nil {
-						mu.Lock()
-						errorsList = append(errorsList, fmt.Errorf("Document %d: %v", documentID, err))
-						mu.Unlock()
-						log.Errorf("Error generating custom fields for document %d: %v", documentID, err)
-						return
-					}
-				}
-			}
-
+			// 3. Map the VLM JSON result to the DocumentSuggestion struct expected by the frontend
 			mu.Lock()
 			suggestion := DocumentSuggestion{
-				ID:               documentID,
-				OriginalDocument: doc,
+				ID:                     documentID,
+				OriginalDocument:       doc,
+				SuggestedTitle:         vlmResult.Title,
+				SuggestedCorrespondent: vlmResult.Correspondent,
+				SuggestedCreatedDate:   vlmResult.CreatedDate,
+				SuggestedDocumentType:  vlmResult.DocumentType,
+				SuggestedTags:          vlmResult.Tags,
+				RemoveTags:             []string{"paperless-gpt-auto"},
 			}
-			settingsMutex.RLock()
-			suggestion.CustomFieldsWriteMode = settings.CustomFieldsWriteMode
-			suggestion.CustomFieldsEnable = settings.CustomFieldsEnable
-			settingsMutex.RUnlock()
-			// Titles
-			if suggestionRequest.GenerateTitles {
-				docLogger.Printf("Suggested title for document %d: %s", documentID, suggestedTitle)
-				suggestion.SuggestedTitle = suggestedTitle
-			} else {
-				suggestion.SuggestedTitle = doc.Title
-			}
-
-			// Tags
-			if suggestionRequest.GenerateTags {
-				docLogger.Printf("Suggested tags for document %d: %v", documentID, suggestedTags)
-				suggestion.SuggestedTags = suggestedTags
-			} else {
-				suggestion.SuggestedTags = doc.Tags
-			}
-
-			// Correspondents
-			if suggestionRequest.GenerateCorrespondents {
-				log.Printf("Suggested correspondent for document %d: %s", documentID, suggestedCorrespondent)
-				suggestion.SuggestedCorrespondent = suggestedCorrespondent
-			} else {
-				suggestion.SuggestedCorrespondent = ""
-			}
-
-			// Document Type
-			if suggestionRequest.GenerateDocumentTypes {
-				log.Printf("Suggested document type for document %d: %s", documentID, suggestedDocumentType)
-				suggestion.SuggestedDocumentType = suggestedDocumentType
-			} else {
-				suggestion.SuggestedDocumentType = ""
-			}
-
-			// CreatedDate
-			if suggestionRequest.GenerateCreatedDate {
-				log.Printf("Suggested createdDate for document %d: %s", documentID, suggestedCreatedDate)
-				suggestion.SuggestedCreatedDate = suggestedCreatedDate
-			} else {
-				suggestion.SuggestedCreatedDate = ""
-			}
-
-			// Custom Fields
-			if suggestionRequest.GenerateCustomFields {
-				log.Printf("Suggested custom fields for document %d: %v", documentID, suggestedCustomFields)
-				suggestion.SuggestedCustomFields = suggestedCustomFields
-			}
-
-			// Remove manual tag from the list of suggested tags
-			suggestion.RemoveTags = []string{manualTag, autoTag}
 
 			documentSuggestions = append(documentSuggestions, suggestion)
 			mu.Unlock()
 
 			elapsed := time.Since(startTime)
-			// Format as HH:MM:SS using UTC zero-time base.
 			runtime := time.Unix(0, elapsed.Nanoseconds()).UTC()
-			docLogger.Printf("Document %d processed successfully. Runtime: %s",
+			docLogger.Printf("Document %d processed successfully via VLM. Runtime: %s",
 				documentID, runtime.Format("15:04:05"))
 		}(documents[i])
 	}
-
 	wg.Wait()
 
 	if len(errorsList) > 0 {
@@ -721,7 +230,6 @@ func getTodayDate() string {
 
 // stripReasoning removes the reasoning from the content indicated by <think> and </think> tags.
 func stripReasoning(content string) string {
-	// Remove reasoning from the content
 	reasoningStart := strings.Index(content, "<think>")
 	if reasoningStart != -1 {
 		reasoningEnd := strings.Index(content, "</think>")
@@ -729,17 +237,16 @@ func stripReasoning(content string) string {
 			content = content[:reasoningStart] + content[reasoningEnd+len("</think>"):]
 		}
 	}
-
-	// Trim whitespace
-	content = strings.TrimSpace(content)
-	return content
+	return strings.TrimSpace(content)
 }
 
 // stripMarkdown removes the markdown code block from the content.
 func stripMarkdown(content string) string {
-	// Remove markdown code block
 	if strings.HasPrefix(content, "```json") {
 		content = strings.TrimPrefix(content, "```json")
+		content = strings.TrimSuffix(content, "```")
+	} else if strings.HasPrefix(content, "```") {
+		content = strings.TrimPrefix(content, "```")
 		content = strings.TrimSuffix(content, "```")
 	}
 	return strings.TrimSpace(content)
