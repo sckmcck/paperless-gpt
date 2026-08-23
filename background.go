@@ -32,31 +32,13 @@ func StartBackgroundTasks(ctx context.Context, app BackgroundProcessor) {
 			default: // needed to make this non-blocking
 			}
 
-			processedCount, err := func() (count int, err error) {
-				count = 0
-
-				// If OCR is enabled, run OCR tagging first
-				if app.isOcrEnabled() {
-					ocrCount, err := app.processAutoOcrTagDocuments(ctx)
-					if err != nil {
-						return 0, fmt.Errorf("error in processAutoOcrTagDocuments: %w", err)
-					}
-					count += ocrCount
-				}
-
-				// Run auto-tagging after OCR
-				autoCount, err := app.processAutoTagDocuments(ctx)
-				if err != nil {
-					return 0, fmt.Errorf("error in processAutoTagDocuments: %w", err)
-				}
-				count += autoCount
-
-				return count, nil
-			}()
+			processedCount, err := runBackgroundCycle(ctx, app)
 
 			if err != nil {
 				log.Errorf("Error in background tagging: %v", err)
-				time.Sleep(backoffDuration)
+				if !sleepOrDone(ctx, backoffDuration) {
+					return
+				}
 
 				// Exponential backoff logic
 				backoffDuration *= 2
@@ -71,10 +53,65 @@ func StartBackgroundTasks(ctx context.Context, app BackgroundProcessor) {
 
 			// If nothing was processed, pause before next cycle
 			if processedCount == 0 {
-				time.Sleep(pollingInterval)
+				if !sleepOrDone(ctx, pollingInterval) {
+					return
+				}
 			}
 		}
 	}()
+}
+
+// runBackgroundCycle fully drains the OCR queue before touching the
+// auto-tagging queue (and vice versa on the next cycle once OCR is empty).
+// OCR and tagging are expected to run against different local models
+// (e.g. two different llama.cpp-served models), and swapping the loaded
+// model on every document is expensive, so each queue is worked through
+// completely before the other model is ever invoked.
+func runBackgroundCycle(ctx context.Context, app BackgroundProcessor) (int, error) {
+	total := 0
+
+	if app.isOcrEnabled() {
+		for {
+			if ctx.Err() != nil {
+				return total, nil
+			}
+			n, err := app.processAutoOcrTagDocuments(ctx)
+			total += n
+			if err != nil {
+				return total, fmt.Errorf("error in processAutoOcrTagDocuments: %w", err)
+			}
+			if n == 0 {
+				break
+			}
+		}
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return total, nil
+		}
+		n, err := app.processAutoTagDocuments(ctx)
+		total += n
+		if err != nil {
+			return total, fmt.Errorf("error in processAutoTagDocuments: %w", err)
+		}
+		if n == 0 {
+			break
+		}
+	}
+
+	return total, nil
+}
+
+// sleepOrDone waits for d, returning early (and reporting false) if ctx is
+// cancelled first, so shutdown stays responsive even during long backoffs.
+func sleepOrDone(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
 }
 
 // processAutoTagDocuments handles the background auto-tagging of documents using the VLM
@@ -240,13 +277,6 @@ func (app *App) processAutoOcrTagDocuments(ctx context.Context) (int, error) {
 			OriginalDocument: document,
 			SuggestedContent: processedDoc.Text,
 			RemoveTags:       []string{autoOcrTag},
-			// Add OCR complete tag if tagging is enabled and PDF wasn't uploaded (upload handles tagging)
-			AddTags: func() []string {
-				if app.pdfOCRTagging && !options.UploadPDF {
-					return []string{app.pdfOCRCompleteTag}
-				}
-				return nil
-			}(),
 		}
 
 		if (app.pdfOCRTagging) && app.pdfOCRCompleteTag != "" {

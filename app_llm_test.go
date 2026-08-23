@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"fmt"
-	"os"
 	"testing"
 	"text/template"
 
@@ -11,8 +9,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tmc/langchaingo/llms"
-	"github.com/tmc/langchaingo/textsplitter"
-	"gorm.io/gorm"
 )
 
 // Mock LLM for testing
@@ -62,344 +58,77 @@ func (m *mockLLM) GenerateContent(ctx context.Context, messages []llms.MessageCo
 	}, nil
 }
 
-// Mock templates for testing
-const (
-	testTitleTemplate = `
-Language: {{.Language}}
-Title: {{.Title}}
-Content: {{.Content}}
+// testVLMTemplate mirrors the fields used by prompts/vlm_extraction_prompt.tmpl
+// without depending on its exact wording.
+const testVLMTemplate = `
+Current Date: {{.CurrentDate}}
+Tags:{{range .Tags}} {{.Name}}{{end}}
+Correspondents:{{range .Correspondents}} {{.Name}}{{end}}
+Document Types:{{range .DocumentTypes}} {{.Name}}{{end}}
 `
-	testTagTemplate = `
-Language: {{.Language}}
-Tags: {{.AvailableTags}}
-Content: {{.Content}}
-`
-	testCorrespondentTemplate = `
-Language: {{.Language}}
-Content: {{.Content}}
-`
-	testCreatedDateContentTemplate = `
-Language: {{.Language}}
-Content: {{.Content}}
-`
-)
 
-func TestPromptTokenLimits(t *testing.T) {
+func TestExtractMetadataWithVLM(t *testing.T) {
 	testLogger := logrus.WithField("test", "test")
 
-	// Initialize test templates
 	var err error
-	titleTemplate, err = template.New("title").Parse(testTitleTemplate)
-	require.NoError(t, err)
-	tagTemplate, err = template.New("tag").Parse(testTagTemplate)
-	require.NoError(t, err)
-	correspondentTemplate, err = template.New("correspondent").Parse(testCorrespondentTemplate)
-	require.NoError(t, err)
-	createdDateTemplate, err = template.New("created_date").Parse(testCreatedDateContentTemplate)
+	vlmTemplate, err = template.New("vlm").Parse(testVLMTemplate)
 	require.NoError(t, err)
 
-	// Save current env and restore after test
-	originalLimit := os.Getenv("TOKEN_LIMIT")
-	defer os.Setenv("TOKEN_LIMIT", originalLimit)
+	tagsMap := map[string]int{"invoice": 1, "receipt": 2}
+	corrsMap := map[string]int{"Acme Corp": 1}
+	docTypes := []DocumentType{{ID: 1, Name: "Invoice"}}
+	images := [][]byte{[]byte("fake-image-bytes")}
 
-	// Create a test app with mock LLM
-	mockLLM := &mockLLM{}
-	app := &App{
-		LLM: mockLLM,
-	}
-
-	// Set up test template
-	testTemplate := template.Must(template.New("test").Parse(`
-Language: {{.Language}}
-Content: {{.Content}}
-`))
-
-	tests := []struct {
-		name       string
-		tokenLimit int
-		content    string
-	}{
-		{
-			name:       "no limit",
-			tokenLimit: 0,
-			content:    "This is the original content that should not be truncated.",
-		},
-		{
-			name:       "content within limit",
-			tokenLimit: 100,
-			content:    "Short content",
-		},
-		{
-			name:       "content exceeds limit",
-			tokenLimit: 50,
-			content:    "This is a much longer content that should definitely be truncated to fit within token limits",
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			// Set token limit for this test
-			os.Setenv("TOKEN_LIMIT", fmt.Sprintf("%d", tc.tokenLimit))
-			resetTokenLimit()
-
-			// Prepare test data
-			data := map[string]interface{}{
-				"Language": "English",
-			}
-
-			// Calculate available tokens
-			availableTokens, err := getAvailableTokensForContent(testTemplate, data)
-			require.NoError(t, err)
-
-			// Truncate content if needed
-			truncatedContent, err := truncateContentByTokens(tc.content, availableTokens)
-			require.NoError(t, err)
-
-			// Test with the app's LLM
-			ctx := context.Background()
-			_, err = app.getSuggestedTitle(ctx, truncatedContent, "Test Title", testLogger)
-			require.NoError(t, err)
-
-			// Verify truncation
-			if tc.tokenLimit > 0 {
-				// Count tokens in final prompt received by LLM
-				splitter := textsplitter.NewTokenSplitter()
-				tokens, err := splitter.SplitText(mockLLM.lastPrompt)
-				require.NoError(t, err)
-
-				// Verify prompt is within limits
-				assert.LessOrEqual(t, len(tokens), tc.tokenLimit,
-					"Final prompt should be within token limit")
-
-				if len(tc.content) > len(truncatedContent) {
-					// Content was truncated
-					t.Logf("Content truncated from %d to %d characters",
-						len(tc.content), len(truncatedContent))
-				}
-			} else {
-				// No limit set, content should be unchanged
-				assert.Contains(t, mockLLM.lastPrompt, tc.content,
-					"Original content should be in prompt when no limit is set")
-			}
-		})
-	}
-}
-
-func TestTokenLimitInCorrespondentGeneration(t *testing.T) {
-	// Save current env and restore after test
-	originalLimit := os.Getenv("TOKEN_LIMIT")
-	defer os.Setenv("TOKEN_LIMIT", originalLimit)
-
-	// Create a test app with mock LLM
-	mockLLM := &mockLLM{}
-	app := &App{
-		LLM: mockLLM,
-	}
-
-	// Test content that would exceed reasonable token limits
-	longContent := "This is a very long content that would normally exceed token limits. " +
-		"It contains multiple sentences and should be truncated appropriately " +
-		"based on the token limit that we set."
-
-	// Set a small token limit
-	os.Setenv("TOKEN_LIMIT", "50")
-	resetTokenLimit()
-
-	// Call getSuggestedCorrespondent
-	ctx := context.Background()
-	availableCorrespondents := []string{"Test Corp", "Example Inc"}
-	correspondentBlackList := []string{"Blocked Corp"}
-
-	_, err := app.getSuggestedCorrespondent(ctx, longContent, "Test Title", availableCorrespondents, correspondentBlackList)
-	require.NoError(t, err)
-
-	// Verify the final prompt size
-	splitter := textsplitter.NewTokenSplitter()
-	tokens, err := splitter.SplitText(mockLLM.lastPrompt)
-	require.NoError(t, err)
-
-	// Final prompt should be within token limit
-	assert.LessOrEqual(t, len(tokens), 50, "Final prompt should be within token limit")
-}
-
-func TestTokenLimitInTagGeneration(t *testing.T) {
-	testLogger := logrus.WithField("test", "test")
-
-	// Save current env and restore after test
-	originalLimit := os.Getenv("TOKEN_LIMIT")
-	defer os.Setenv("TOKEN_LIMIT", originalLimit)
-
-	// Create a test app with mock LLM
-	mockLLM := &mockLLM{}
-	app := &App{
-		LLM: mockLLM,
-	}
-
-	// Test content that would exceed reasonable token limits
-	longContent := "This is a very long content that would normally exceed token limits. " +
-		"It contains multiple sentences and should be truncated appropriately."
-
-	// Set a small token limit
-	os.Setenv("TOKEN_LIMIT", "50")
-	resetTokenLimit()
-
-	// Call getSuggestedTags
-	ctx := context.Background()
-	availableTags := []string{"test", "example"}
-	originalTags := []string{"original"}
-
-	_, err := app.getSuggestedTags(ctx, longContent, "Test Title", availableTags, originalTags, testLogger)
-	require.NoError(t, err)
-
-	// Verify the final prompt size
-	splitter := textsplitter.NewTokenSplitter()
-	tokens, err := splitter.SplitText(mockLLM.lastPrompt)
-	require.NoError(t, err)
-
-	// Final prompt should be within token limit
-	assert.LessOrEqual(t, len(tokens), 50, "Final prompt should be within token limit")
-}
-
-func TestCreateNewTagsFiltering(t *testing.T) {
-	testLogger := logrus.WithField("test", "test")
-
-	// Initialize tag template for this test
-	var err error
-	tagTemplate, err = template.New("tag").Parse(testTagTemplate)
-	require.NoError(t, err)
-
-	// Save and restore createNewTags
-	originalCreateNewTags := createNewTags
-	defer func() { createNewTags = originalCreateNewTags }()
-
-	ctx := context.Background()
-	availableTags := []string{"invoice", "receipt", "tax"}
-	originalTags := []string{}
-
-	t.Run("default filters out new tags", func(t *testing.T) {
-		createNewTags = false
-		mockLLM := &mockLLM{Response: "invoice, new-tag, receipt"}
+	t.Run("parses well-formed JSON response", func(t *testing.T) {
+		mockLLM := &mockLLM{Response: `{"title":"Test Invoice","correspondent":"Acme Corp","document_type":"Invoice","tags":["invoice","receipt"],"created_date":"2026-01-15"}`}
 		app := &App{LLM: mockLLM}
 
-		tags, err := app.getSuggestedTags(ctx, "Some document content", "Test Invoice", availableTags, originalTags, testLogger)
+		result, err := app.extractMetadataWithVLM(context.Background(), images, tagsMap, corrsMap, docTypes, testLogger)
 		require.NoError(t, err)
+		assert.Equal(t, "Test Invoice", result.Title)
+		assert.Equal(t, "Acme Corp", result.Correspondent)
+		assert.Equal(t, "Invoice", result.DocumentType)
+		assert.Equal(t, []string{"invoice", "receipt"}, result.Tags)
+		assert.Equal(t, "2026-01-15", result.CreatedDate)
 
-		assert.Contains(t, tags, "invoice")
-		assert.Contains(t, tags, "receipt")
-		assert.NotContains(t, tags, "new-tag")
+		// The prompt sent to the LLM should reflect the available tags/correspondents/types.
+		assert.Contains(t, mockLLM.lastPrompt, "invoice")
+		assert.Contains(t, mockLLM.lastPrompt, "Acme Corp")
 	})
 
-	t.Run("createNewTags allows new tags", func(t *testing.T) {
-		createNewTags = true
-		mockLLM := &mockLLM{Response: "invoice, new-tag, receipt"}
+	t.Run("strips markdown code fences before parsing", func(t *testing.T) {
+		mockLLM := &mockLLM{Response: "```json\n{\"title\":\"Fenced\",\"correspondent\":\"\",\"document_type\":\"\",\"tags\":[],\"created_date\":\"\"}\n```"}
 		app := &App{LLM: mockLLM}
 
-		tags, err := app.getSuggestedTags(ctx, "Some document content", "Test Invoice", availableTags, originalTags, testLogger)
+		result, err := app.extractMetadataWithVLM(context.Background(), images, tagsMap, corrsMap, docTypes, testLogger)
 		require.NoError(t, err)
-
-		assert.Contains(t, tags, "invoice")
-		assert.Contains(t, tags, "receipt")
-		assert.Contains(t, tags, "new-tag")
+		assert.Equal(t, "Fenced", result.Title)
 	})
 
-	t.Run("createNewTags preserves existing tag casing", func(t *testing.T) {
-		createNewTags = true
-		mockLLM := &mockLLM{Response: "Invoice, NEW-TAG"}
+	t.Run("strips reasoning tags before parsing", func(t *testing.T) {
+		mockLLM := &mockLLM{Response: "<think>reasoning about the document</think>\n{\"title\":\"After Think\",\"correspondent\":\"\",\"document_type\":\"\",\"tags\":[],\"created_date\":\"\"}"}
 		app := &App{LLM: mockLLM}
 
-		tags, err := app.getSuggestedTags(ctx, "Some document content", "Test Invoice", availableTags, originalTags, testLogger)
+		result, err := app.extractMetadataWithVLM(context.Background(), images, tagsMap, corrsMap, docTypes, testLogger)
 		require.NoError(t, err)
-
-		// Existing tag should use the available tag's casing
-		assert.Contains(t, tags, "invoice")
-		// New tag keeps its original casing
-		assert.Contains(t, tags, "NEW-TAG")
+		assert.Equal(t, "After Think", result.Title)
 	})
 
-	t.Run("createNewTags filters out empty tags", func(t *testing.T) {
-		createNewTags = true
-		mockLLM := &mockLLM{Response: "invoice, , receipt"}
+	t.Run("returns error on malformed JSON", func(t *testing.T) {
+		mockLLM := &mockLLM{Response: "not json"}
 		app := &App{LLM: mockLLM}
 
-		tags, err := app.getSuggestedTags(ctx, "Some document content", "Test Invoice", availableTags, originalTags, testLogger)
-		require.NoError(t, err)
-
-		for _, tag := range tags {
-			assert.NotEmpty(t, tag)
-		}
+		_, err := app.extractMetadataWithVLM(context.Background(), images, tagsMap, corrsMap, docTypes, testLogger)
+		assert.Error(t, err)
 	})
-}
 
-func TestTokenLimitInTitleGeneration(t *testing.T) {
-	testLogger := logrus.WithField("test", "test")
+	t.Run("returns error when the LLM call fails", func(t *testing.T) {
+		mockLLM := &mockLLM{Error: assert.AnError}
+		app := &App{LLM: mockLLM}
 
-	// Save current env and restore after test
-	originalLimit := os.Getenv("TOKEN_LIMIT")
-	defer os.Setenv("TOKEN_LIMIT", originalLimit)
-
-	// Create a test app with mock LLM
-	mockLLM := &mockLLM{}
-	app := &App{
-		LLM: mockLLM,
-	}
-
-	// Test content that would exceed reasonable token limits
-	longContent := "This is a very long content that would normally exceed token limits. " +
-		"It contains multiple sentences and should be truncated appropriately."
-
-	// Set a small token limit
-	os.Setenv("TOKEN_LIMIT", "50")
-	resetTokenLimit()
-
-	// Call getSuggestedTitle
-	ctx := context.Background()
-
-	_, err := app.getSuggestedTitle(ctx, longContent, "Original Title", testLogger)
-	require.NoError(t, err)
-
-	// Verify the final prompt size
-	splitter := textsplitter.NewTokenSplitter()
-	tokens, err := splitter.SplitText(mockLLM.lastPrompt)
-	require.NoError(t, err)
-
-	// Final prompt should be within token limit
-	assert.LessOrEqual(t, len(tokens), 50, "Final prompt should be within token limit")
-}
-
-func TestTokenLimitInCreatedDateGeneration(t *testing.T) {
-	testLogger := logrus.WithField("test", "test")
-
-	// Save current env and restore after test
-	originalLimit := os.Getenv("TOKEN_LIMIT")
-	defer os.Setenv("TOKEN_LIMIT", originalLimit)
-
-	// Create a test app with mock LLM
-	mockLLM := &mockLLM{}
-	app := &App{
-		LLM: mockLLM,
-	}
-
-	// Test content that would exceed reasonable token limits
-	longContent := "This is a very long content that would normally exceed token limits. " +
-		"It contains multiple sentences and should be truncated appropriately."
-
-	// Set a small token limit
-	os.Setenv("TOKEN_LIMIT", "50")
-	resetTokenLimit()
-
-	// Call getSuggestedCreatedDate
-	ctx := context.Background()
-
-	_, err := app.getSuggestedCreatedDate(ctx, longContent, testLogger)
-	require.NoError(t, err)
-
-	// Verify the final prompt size
-	splitter := textsplitter.NewTokenSplitter()
-	tokens, err := splitter.SplitText(mockLLM.lastPrompt)
-	require.NoError(t, err)
-
-	// Final prompt should be within token limit
-	assert.LessOrEqual(t, len(tokens), 50, "Final prompt should be within token limit")
+		_, err := app.extractMetadataWithVLM(context.Background(), images, tagsMap, corrsMap, docTypes, testLogger)
+		assert.Error(t, err)
+	})
 }
 
 func TestStripReasoning(t *testing.T) {
@@ -428,132 +157,33 @@ func TestStripReasoning(t *testing.T) {
 	}
 }
 
-// mockPaperlessClient is a mock implementation of the ClientInterface for testing.
-type mockPaperlessClient struct {
-	CustomFields []CustomField
-	Error        error
-}
-
-func (m *mockPaperlessClient) GetCustomFields(ctx context.Context) ([]CustomField, error) {
-	if m.Error != nil {
-		return nil, m.Error
-	}
-	return m.CustomFields, nil
-}
-
-// Implement other methods of the interface with empty bodies as they are not needed for this test.
-func (m *mockPaperlessClient) GetDocumentsByTag(ctx context.Context, tag string, pageSize int) ([]Document, error) {
-	return nil, nil
-}
-func (m *mockPaperlessClient) GetDocumentCountByTag(ctx context.Context, tag string) (int, error) {
-	return 0, nil
-}
-func (m *mockPaperlessClient) UpdateDocuments(ctx context.Context, documents []DocumentSuggestion, db *gorm.DB, isUndo bool) error {
-	return nil
-}
-func (m *mockPaperlessClient) GetDocument(ctx context.Context, documentID int) (Document, error) {
-	return Document{}, nil
-}
-func (m *mockPaperlessClient) GetAllTags(ctx context.Context) (map[string]int, error) {
-	return nil, nil
-}
-func (m *mockPaperlessClient) GetAllCorrespondents(ctx context.Context) (map[string]int, error) {
-	return nil, nil
-}
-func (m *mockPaperlessClient) GetAllDocumentTypes(ctx context.Context) ([]DocumentType, error) {
-	return nil, nil
-}
-func (m *mockPaperlessClient) CreateTag(ctx context.Context, tagName string) (int, error) {
-	return 0, nil
-}
-func (m *mockPaperlessClient) DownloadDocumentAsImages(ctx context.Context, documentID int, pageLimit int) ([]string, int, error) {
-	return nil, 0, nil
-}
-func (m *mockPaperlessClient) DownloadDocumentAsPDF(ctx context.Context, documentID int, limitPages int, split bool) ([]string, []byte, int, error) {
-	return nil, nil, 0, nil
-}
-func (m *mockPaperlessClient) UploadDocument(ctx context.Context, data []byte, filename string, metadata map[string]interface{}) (string, error) {
-	return "", nil
-}
-func (m *mockPaperlessClient) GetTaskStatus(ctx context.Context, taskID string) (map[string]interface{}, error) {
-	return nil, nil
-}
-func (m *mockPaperlessClient) DeleteDocument(ctx context.Context, documentID int) error { return nil }
-
-func TestGetSuggestedCustomFields(t *testing.T) {
-	// 1. Setup
-	mockedLLMResponse := `
-	[
-	  {
-	    "field": "Invoice Number",
-	    "value": "INV-12345"
-	  },
-	  {
-	    "field": "Due Date",
-	    "value": "2025-12-31"
-	  },
-	  {
-		"field": "NonExistentField",
-		"value": "Some Value"
-	  }
-	]
-	`
-
-	mockClient := &mockPaperlessClient{
-		CustomFields: []CustomField{
-			{ID: 1, Name: "Invoice Number", DataType: "string"},
-			{ID: 2, Name: "Due Date", DataType: "date"},
-			{ID: 3, Name: "Amount", DataType: "float"},
+func TestStripMarkdown(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		expected string
+	}{
+		{
+			name:     "no code block",
+			input:    `{"title":"plain"}`,
+			expected: `{"title":"plain"}`,
+		},
+		{
+			name:     "json code block",
+			input:    "```json\n{\"title\":\"fenced\"}\n```",
+			expected: `{"title":"fenced"}`,
+		},
+		{
+			name:     "generic code block",
+			input:    "```\n{\"title\":\"fenced\"}\n```",
+			expected: `{"title":"fenced"}`,
 		},
 	}
 
-	app := &App{
-		LLM:    &mockLLM{Response: mockedLLMResponse},
-		Client: mockClient,
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			result := stripMarkdown(tc.input)
+			assert.Equal(t, tc.expected, result)
+		})
 	}
-
-	// Create a dummy template file as loadTemplates() will be called
-	err := os.MkdirAll("prompts", 0755)
-	require.NoError(t, err)
-	err = os.WriteFile("prompts/custom_field_prompt.tmpl", []byte("test"), 0644)
-	require.NoError(t, err)
-	defer os.RemoveAll("prompts")
-
-	err = loadTemplates()
-	require.NoError(t, err)
-
-	// 2. Define Inputs
-	doc := Document{
-		Content: "The invoice number is INV-12345 and the due date is 2025-12-31.",
-	}
-	selectedFieldIDs := []int{1, 2} // User has selected "Invoice Number" and "Due Date"
-
-	// 3. Execute
-	testLogger := logrus.WithField("test", "TestGetSuggestedCustomFields")
-	suggestions, err := app.getSuggestedCustomFields(context.Background(), doc, selectedFieldIDs, testLogger)
-
-	// 4. Assert
-	require.NoError(t, err)
-	require.NotNil(t, suggestions)
-	assert.Len(t, suggestions, 2, "Should return 2 suggestions, ignoring the non-existent one")
-
-	// Check Invoice Number
-	invoiceField, ok := findFieldByID(suggestions, 1)
-	assert.True(t, ok, "Invoice Number (ID 1) should be in the suggestions")
-	assert.Equal(t, "INV-12345", invoiceField.Value)
-
-	// Check Due Date
-	dueDateField, ok := findFieldByID(suggestions, 2)
-	assert.True(t, ok, "Due Date (ID 2) should be in the suggestions")
-	assert.Equal(t, "2025-12-31", dueDateField.Value)
-}
-
-// Helper function to find a custom field by ID in a slice
-func findFieldByID(fields []CustomFieldSuggestion, id int) (CustomFieldSuggestion, bool) {
-	for _, field := range fields {
-		if field.ID == id {
-			return field, true
-		}
-	}
-	return CustomFieldSuggestion{}, false
 }

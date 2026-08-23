@@ -109,23 +109,36 @@ type appStubBG struct {
 	*App
 	ocrCalls int
 	tagCalls int
+
+	// Simulated queue depth: processAutoOcrTagDocuments/processAutoTagDocuments
+	// report 1 processed document per call until their pool is drained, then
+	// report 0 (mirroring a real queue running dry), so the drain-loop in
+	// runBackgroundCycle behaves like it would against a real backlog.
+	ocrRemaining int
+	tagRemaining int
 }
 
 func (a *appStubBG) isOcrEnabled() bool { return true }
 func (a *appStubBG) processAutoOcrTagDocuments(ctx context.Context) (int, error) {
 	a.ocrCalls++
-	// Return fixed count for background test
 	if a.App == nil {
-		return 1, nil
+		if a.ocrRemaining > 0 {
+			a.ocrRemaining--
+			return 1, nil
+		}
+		return 0, nil
 	}
 	return a.App.processAutoOcrTagDocuments(ctx)
 }
 
 func (a *appStubBG) processAutoTagDocuments(ctx context.Context) (int, error) {
 	a.tagCalls++
-	// Return fixed count for background test
 	if a.App == nil {
-		return 1, nil
+		if a.tagRemaining > 0 {
+			a.tagRemaining--
+			return 1, nil
+		}
+		return 0, nil
 	}
 	return a.App.processAutoTagDocuments(ctx)
 }
@@ -291,7 +304,7 @@ func TestBackgroundTasks_ShutdownOnContextCancel(t *testing.T) {
 	})
 
 	// Create stub app without base App for background test
-	app := &appStubBG{}
+	app := &appStubBG{ocrRemaining: 3, tagRemaining: 3}
 	done := make(chan struct{})
 
 	// Start in test wrapper that closes when background exits
