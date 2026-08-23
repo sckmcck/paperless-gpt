@@ -64,7 +64,6 @@ type Config struct {
 	VisionLLMProvider string
 	VisionLLMModel    string
 	VisionLLMPrompt   string
-	VLMPrompt         string // Optional, for VLM-specific prompt
 
 	// Azure Document Intelligence settings
 	AzureEndpoint            string

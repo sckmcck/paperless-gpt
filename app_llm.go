@@ -140,18 +140,7 @@ func (app *App) generateDocumentSuggestions(ctx context.Context, suggestionReque
 			docLogger := documentLogger(documentID)
 			startTime := time.Now()
 
-			// 1. Download images centrally so both background and UI requests work!
-			docLogger.Printf("Downloading images for Document ID %d via VLM...", documentID)
-
-			if err != nil {
-				mu.Lock()
-				errorsList = append(errorsList, fmt.Errorf("Document %d: failed to download images: %v", documentID, err))
-				mu.Unlock()
-				docLogger.Errorf("Error downloading images for document %d: %v", documentID, err)
-				return
-			}
-
-			// 1. Download images centrally (Returns a list of temporary file paths)
+			// Download images centrally (returns a list of temporary file paths)
 			docLogger.Printf("Downloading images for Document ID %d via VLM...", documentID)
 			imagePaths, _, err := app.Client.DownloadDocumentAsImages(ctx, documentID, limitOcrPages)
 			if err != nil {
@@ -192,17 +181,30 @@ func (app *App) generateDocumentSuggestions(ctx context.Context, suggestionReque
 				return // <--- CRITICAL: Make sure this return is here so it doesn't crash on the next line!
 			}
 
-			// 3. Map the VLM JSON result to the DocumentSuggestion struct expected by the frontend
+			// 3. Map the VLM JSON result to the DocumentSuggestion struct expected by the
+			// frontend, honoring which fields the caller actually asked to generate. The VLM
+			// itself always extracts everything in one pass (splitting it into per-field calls
+			// would defeat the point of the single-pass design), so filtering happens here.
 			mu.Lock()
 			suggestion := DocumentSuggestion{
-				ID:                     documentID,
-				OriginalDocument:       doc,
-				SuggestedTitle:         vlmResult.Title,
-				SuggestedCorrespondent: vlmResult.Correspondent,
-				SuggestedCreatedDate:   vlmResult.CreatedDate,
-				SuggestedDocumentType:  vlmResult.DocumentType,
-				SuggestedTags:          vlmResult.Tags,
-				RemoveTags:             []string{"paperless-gpt-auto"},
+				ID:               documentID,
+				OriginalDocument: doc,
+				RemoveTags:       []string{autoTag},
+			}
+			if suggestionRequest.GenerateTitles {
+				suggestion.SuggestedTitle = vlmResult.Title
+			}
+			if suggestionRequest.GenerateCorrespondents {
+				suggestion.SuggestedCorrespondent = vlmResult.Correspondent
+			}
+			if suggestionRequest.GenerateCreatedDate {
+				suggestion.SuggestedCreatedDate = vlmResult.CreatedDate
+			}
+			if suggestionRequest.GenerateDocumentTypes {
+				suggestion.SuggestedDocumentType = vlmResult.DocumentType
+			}
+			if suggestionRequest.GenerateTags {
+				suggestion.SuggestedTags = vlmResult.Tags
 			}
 
 			documentSuggestions = append(documentSuggestions, suggestion)

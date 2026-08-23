@@ -36,7 +36,11 @@ var (
 	log = logrus.New()
 
 	// Environment Variables
-	paperlessInsecureSkipVerify   = os.Getenv("PAPERLESS_INSECURE_SKIP_VERIFY") == "true"
+	paperlessInsecureSkipVerify = os.Getenv("PAPERLESS_INSECURE_SKIP_VERIFY") == "true"
+	// STALE: parsed here and documented in README.md as an active feature, but nothing
+	// reads correspondentBlackList anymore - correspondent suggestions come from the
+	// single-pass VLM extraction (extractMetadataWithVLM in app_llm.go), which has no
+	// awareness of this list. Setting CORRESPONDENT_BLACK_LIST currently has no effect.
 	correspondentBlackList        = strings.Split(os.Getenv("CORRESPONDENT_BLACK_LIST"), ",")
 	paperlessBaseURL              = os.Getenv("PAPERLESS_BASE_URL")
 	paperlessAPIToken             = os.Getenv("PAPERLESS_API_TOKEN")
@@ -87,6 +91,13 @@ var (
 	processCompletedTag           = os.Getenv("PROCESS_COMPLETED_TAG")
 
 	// Templates
+	//
+	// STALE: titleTemplate/tagTemplate/correspondentTemplate/documentTypeTemplate/
+	// createdDateTemplate/customFieldTemplate are loaded here and remain editable via
+	// GET/POST /api/prompts and the web UI's Settings > Prompts editor, but nothing
+	// executes them anymore - suggestion generation was switched to a single-pass VLM
+	// call (see extractMetadataWithVLM in app_llm.go) that only uses vlmTemplate.
+	// Editing these six templates through the UI silently has no effect.
 	titleTemplate         *template.Template
 	tagTemplate           *template.Template
 	correspondentTemplate *template.Template
@@ -218,14 +229,6 @@ func main() {
 
 	ocrPrompt := promptBuffer.String()
 
-	err = vlmTemplate.Execute(&promptBuffer, map[string]interface{}{
-		"Language": getLikelyLanguage(),
-	})
-	if err != nil {
-		log.Fatalf("error executing tag template: %v", err)
-	}
-	vlmPrompt := promptBuffer.String()
-
 	var visionLlmMaxTokens int
 	if maxTokensStr := os.Getenv("VISION_LLM_MAX_TOKENS"); maxTokensStr != "" {
 		if parsed, err := strconv.Atoi(maxTokensStr); err == nil {
@@ -281,7 +284,6 @@ func main() {
 		VisionLLMProvider:        visionLlmProvider,
 		VisionLLMModel:           visionLlmModel,
 		VisionLLMPrompt:          ocrPrompt,
-		VLMPrompt:                vlmPrompt,
 		AzureEndpoint:            azureDocAIEndpoint,
 		AzureAPIKey:              azureDocAIKey,
 		AzureModelID:             azureDocAIModelID,

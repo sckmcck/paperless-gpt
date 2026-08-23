@@ -22,16 +22,6 @@ export interface GenerateSuggestionsRequest {
   generate_correspondents?: boolean;
   generate_document_types?: boolean;
   generate_created_date?: boolean;
-  generate_custom_fields?: boolean;
-  selected_custom_field_ids?: number[];
-  custom_field_write_mode?: string;
-}
-
-export interface CustomFieldSuggestion {
-  id: number;
-  value: any;
-  name: string;
-  isSelected: boolean;
 }
 
 export interface DocumentSuggestion {
@@ -43,7 +33,6 @@ export interface DocumentSuggestion {
   suggested_correspondent?: string;
   suggested_document_type?: string;
   suggested_created_date?: string;
-  suggested_custom_fields?: CustomFieldSuggestion[];
 }
 
 export interface TagOption {
@@ -51,17 +40,10 @@ export interface TagOption {
   name: string;
 }
 
-interface CustomField {
-  id: number;
-  name: string;
-  data_type: string;
-}
-
 const DocumentProcessor: React.FC = () => {
   const [documents, setDocuments] = useState<Document[]>([]);
   const [suggestions, setSuggestions] = useState<DocumentSuggestion[]>([]);
   const [availableTags, setAvailableTags] = useState<TagOption[]>([]);
-  const [allCustomFields, setAllCustomFields] = useState<CustomField[]>([]);
   const [loading, setLoading] = useState(true);
   const [processing, setProcessing] = useState(false);
   const [updating, setUpdating] = useState(false);
@@ -72,21 +54,18 @@ const DocumentProcessor: React.FC = () => {
   const [generateCorrespondents, setGenerateCorrespondents] = useState(true);
   const [generateDocumentTypes, setGenerateDocumentTypes] = useState(true);
   const [generateCreatedDate, setGenerateCreatedDate] = useState(true);
-  const [generateCustomFields, setGenerateCustomFields] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   // Custom hook to fetch initial data
   const fetchInitialData = useCallback(async () => {
     try {
-      const [filterTagRes, documentsRes, tagsRes, customFieldsRes] = await Promise.all([
+      const [filterTagRes, documentsRes, tagsRes] = await Promise.all([
         axios.get<{ tag: string }>("./api/filter-tag"),
         axios.get<Document[]>("./api/documents"),
         axios.get<Record<string, number>>("./api/tags"),
-        axios.get<CustomField[]>('./api/custom_fields'),
       ]);
 
       setFilterTag(filterTagRes.data.tag);
-      setAllCustomFields(customFieldsRes.data || []);
       setDocuments(documentsRes.data);
       const tags = Object.keys(tagsRes.data).map((tag) => ({
         id: tag,
@@ -116,7 +95,6 @@ const DocumentProcessor: React.FC = () => {
         generate_correspondents: generateCorrespondents,
         generate_document_types: generateDocumentTypes,
         generate_created_date: generateCreatedDate,
-        generate_custom_fields: generateCustomFields,
       };
 
       const { data } = await axios.post<DocumentSuggestion[]>(
@@ -124,18 +102,7 @@ const DocumentProcessor: React.FC = () => {
         requestPayload
       );
 
-      // Post-process suggestions to add names and isSelected flag
-      const customFieldMap = new Map((allCustomFields || []).map(cf => [cf.id, cf.name]));
-      const processedSuggestions = data.map(suggestion => ({
-        ...suggestion,
-        suggested_custom_fields: suggestion.suggested_custom_fields?.map(cf => ({
-          ...cf,
-          name: customFieldMap.get(cf.id) || 'Unknown Field',
-          isSelected: true,
-        })),
-      }));
-
-      setSuggestions(processedSuggestions);
+      setSuggestions(data);
     } catch (err) {
       console.error("Error generating suggestions:", err);
       setError("Failed to generate suggestions.");
@@ -148,16 +115,7 @@ const DocumentProcessor: React.FC = () => {
     setUpdating(true);
     setError(null);
     try {
-      // Filter out deselected custom fields before sending
-      const payload = suggestions.map(suggestion => {
-        const { suggested_custom_fields, ...rest } = suggestion;
-        return {
-          ...rest,
-          suggested_custom_fields: suggested_custom_fields?.filter(cf => cf.isSelected),
-        };
-      });
-
-      await axios.patch("./api/update-documents", payload);
+      await axios.patch("./api/update-documents", suggestions);
       setIsSuccessModalOpen(true);
       setSuggestions([]);
     } catch (err) {
@@ -175,21 +133,6 @@ const DocumentProcessor: React.FC = () => {
           ? {
               ...doc,
               suggested_tags: [...(doc.suggested_tags || []), tag.name],
-            }
-          : doc
-      )
-    );
-  };
-
-  const handleCustomFieldSuggestionToggle = (docId: number, fieldId: number) => {
-    setSuggestions(prevSuggestions =>
-      prevSuggestions.map(doc =>
-        doc.id === docId
-          ? {
-              ...doc,
-              suggested_custom_fields: doc.suggested_custom_fields?.map(cf =>
-                cf.id === fieldId ? { ...cf, isSelected: !cf.isSelected } : cf
-              ),
             }
           : doc
       )
@@ -372,15 +315,6 @@ const DocumentProcessor: React.FC = () => {
               />
               <span className="text-gray-700 dark:text-gray-200">Generate Created Date</span>
             </label>
-            <label className="flex items-center space-x-2">
-              <input
-                type="checkbox"
-                checked={generateCustomFields}
-                onChange={(e) => setGenerateCustomFields(e.target.checked)}
-                className="dark:bg-gray-700 dark:border-gray-600"
-              />
-              <span className="text-gray-700 dark:text-gray-200">Generate Custom Fields</span>
-            </label>
           </div>
         </DocumentsToProcess>
       ) : (
@@ -393,7 +327,6 @@ const DocumentProcessor: React.FC = () => {
           onCorrespondentChange={handleCorrespondentChange}
           onDocumentTypeChange={handleDocumentTypeChange}
           onCreatedDateChange={handleCreatedDateChange}
-          onCustomFieldSuggestionToggle={handleCustomFieldSuggestionToggle}
           onBack={resetSuggestions}
           onUpdate={handleUpdateDocuments}
           updating={updating}

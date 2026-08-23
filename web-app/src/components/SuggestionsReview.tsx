@@ -11,7 +11,6 @@ interface SuggestionsReviewProps {
   onCorrespondentChange: (docId: number, correspondent: string) => void;
   onDocumentTypeChange: (docId: number, documentType: string) => void;
   onCreatedDateChange: (docId: number, createdDate: string) => void;
-  onCustomFieldSuggestionToggle: (docId: number, fieldId: number) => void;
   onBack: () => void;
   onUpdate: () => void;
   updating: boolean;
@@ -26,7 +25,6 @@ const SuggestionsReview: React.FC<SuggestionsReviewProps> = ({
   onCorrespondentChange,
   onDocumentTypeChange,
   onCreatedDateChange,
-  onCustomFieldSuggestionToggle,
   onBack,
   onUpdate,
   updating,
@@ -47,7 +45,6 @@ const SuggestionsReview: React.FC<SuggestionsReviewProps> = ({
           onCorrespondentChange={onCorrespondentChange}
           onDocumentTypeChange={onDocumentTypeChange}
           onCreatedDateChange={onCreatedDateChange}
-          onCustomFieldSuggestionToggle={onCustomFieldSuggestionToggle}
         />
       ))}
     </div>

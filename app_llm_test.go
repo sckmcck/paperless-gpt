@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"text/template"
 
@@ -9,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tmc/langchaingo/llms"
+	"gorm.io/gorm"
 )
 
 // Mock LLM for testing
@@ -186,4 +189,140 @@ func TestStripMarkdown(t *testing.T) {
 			assert.Equal(t, tc.expected, result)
 		})
 	}
+}
+
+// mockGenSuggestionsClient is a minimal ClientInterface implementation for
+// exercising generateDocumentSuggestions without any real Paperless server.
+// DownloadDocumentAsImages returns no files by default; wrap it in
+// downloadStubClient to point at a real on-disk file.
+type mockGenSuggestionsClient struct{}
+
+func (m *mockGenSuggestionsClient) GetDocumentsByTag(ctx context.Context, tag string, pageSize int) ([]Document, error) {
+	return nil, nil
+}
+func (m *mockGenSuggestionsClient) GetDocumentCountByTag(ctx context.Context, tag string) (int, error) {
+	return 0, nil
+}
+func (m *mockGenSuggestionsClient) UpdateDocuments(ctx context.Context, documents []DocumentSuggestion, db *gorm.DB, isUndo bool) error {
+	return nil
+}
+func (m *mockGenSuggestionsClient) GetDocument(ctx context.Context, documentID int) (Document, error) {
+	return Document{}, nil
+}
+func (m *mockGenSuggestionsClient) GetAllTags(ctx context.Context) (map[string]int, error) {
+	return map[string]int{"invoice": 1}, nil
+}
+func (m *mockGenSuggestionsClient) GetAllCorrespondents(ctx context.Context) (map[string]int, error) {
+	return map[string]int{"Acme Corp": 1}, nil
+}
+func (m *mockGenSuggestionsClient) GetAllDocumentTypes(ctx context.Context) ([]DocumentType, error) {
+	return []DocumentType{{ID: 1, Name: "Invoice"}}, nil
+}
+func (m *mockGenSuggestionsClient) GetCustomFields(ctx context.Context) ([]CustomField, error) {
+	return nil, nil
+}
+func (m *mockGenSuggestionsClient) CreateTag(ctx context.Context, tagName string) (int, error) {
+	return 0, nil
+}
+func (m *mockGenSuggestionsClient) DownloadDocumentAsImages(ctx context.Context, documentID int, pageLimit int) ([]string, int, error) {
+	return nil, 1, nil
+}
+func (m *mockGenSuggestionsClient) DownloadDocumentAsPDF(ctx context.Context, documentID int, limitPages int, split bool) ([]string, []byte, int, error) {
+	return nil, nil, 0, nil
+}
+func (m *mockGenSuggestionsClient) UploadDocument(ctx context.Context, data []byte, filename string, metadata map[string]interface{}) (string, error) {
+	return "", nil
+}
+func (m *mockGenSuggestionsClient) GetTaskStatus(ctx context.Context, taskID string) (map[string]interface{}, error) {
+	return nil, nil
+}
+func (m *mockGenSuggestionsClient) DeleteDocument(ctx context.Context, documentID int) error {
+	return nil
+}
+
+// newTestImageFile writes a throwaway image file that
+// generateDocumentSuggestions can download-and-delete during the test.
+func newTestImageFile(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "page-1.jpg")
+	require.NoError(t, os.WriteFile(path, []byte("fake-image-bytes"), 0644))
+	return path
+}
+
+func TestGenerateDocumentSuggestions(t *testing.T) {
+	testLogger := logrus.WithField("test", "test")
+
+	var err error
+	vlmTemplate, err = template.New("vlm").Parse(testVLMTemplate)
+	require.NoError(t, err)
+
+	vlmResponse := `{"title":"Test Invoice","correspondent":"Acme Corp","document_type":"Invoice","tags":["invoice"],"created_date":"2026-01-15"}`
+
+	t.Run("removes the configured auto tag, not a hardcoded literal", func(t *testing.T) {
+		originalAutoTag := autoTag
+		autoTag = "custom-auto-tag"
+		defer func() { autoTag = originalAutoTag }()
+
+		client := &downloadStubClient{mockGenSuggestionsClient: &mockGenSuggestionsClient{}, path: newTestImageFile(t)}
+
+		app := &App{
+			LLM:    &mockLLM{Response: vlmResponse},
+			Client: client,
+		}
+
+		req := GenerateSuggestionsRequest{
+			Documents:              []Document{{ID: 1}},
+			GenerateTitles:         true,
+			GenerateTags:           true,
+			GenerateCorrespondents: true,
+			GenerateDocumentTypes:  true,
+			GenerateCreatedDate:    true,
+		}
+
+		results, err := app.generateDocumentSuggestions(context.Background(), req, testLogger)
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		assert.Equal(t, []string{"custom-auto-tag"}, results[0].RemoveTags)
+	})
+
+	t.Run("only applies fields the caller asked to generate", func(t *testing.T) {
+		client := &downloadStubClient{mockGenSuggestionsClient: &mockGenSuggestionsClient{}, path: newTestImageFile(t)}
+
+		app := &App{
+			LLM:    &mockLLM{Response: vlmResponse},
+			Client: client,
+		}
+
+		req := GenerateSuggestionsRequest{
+			Documents:              []Document{{ID: 1}},
+			GenerateTitles:         true,
+			GenerateTags:           false,
+			GenerateCorrespondents: false,
+			GenerateDocumentTypes:  true,
+			GenerateCreatedDate:    false,
+		}
+
+		results, err := app.generateDocumentSuggestions(context.Background(), req, testLogger)
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+
+		suggestion := results[0]
+		assert.Equal(t, "Test Invoice", suggestion.SuggestedTitle)
+		assert.Equal(t, "Invoice", suggestion.SuggestedDocumentType)
+		assert.Empty(t, suggestion.SuggestedTags, "tags were not requested")
+		assert.Empty(t, suggestion.SuggestedCorrespondent, "correspondent was not requested")
+		assert.Empty(t, suggestion.SuggestedCreatedDate, "created date was not requested")
+	})
+}
+
+// downloadStubClient overrides DownloadDocumentAsImages to return a real,
+// on-disk file path (as the real client would), while delegating everything
+// else to the embedded mock.
+type downloadStubClient struct {
+	*mockGenSuggestionsClient
+	path string
+}
+
+func (c *downloadStubClient) DownloadDocumentAsImages(ctx context.Context, documentID int, pageLimit int) ([]string, int, error) {
+	return []string{c.path}, 1, nil
 }
