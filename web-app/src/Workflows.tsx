@@ -36,6 +36,7 @@ interface WorkflowConfig {
   generate_custom_fields?: boolean | null;
   enable_ocr?: boolean | null;
   ocr_limit_pages?: number | null;
+  vision_extraction?: boolean | null;
   custom_field_ids?: number[];
   prompts?: Record<string, string>;
 }
@@ -55,6 +56,8 @@ interface WorkflowDefaults {
   storage_dir: string;
   ocr_enabled: boolean;
   ocr_prompt_override_supported: boolean;
+  vision_extraction: boolean;
+  vision_llm_configured: boolean;
   generate: Record<FlagKey, boolean>;
   prompts: Record<string, string>;
   custom_fields: { id: number; name: string; data_type: string }[];
@@ -87,7 +90,18 @@ interface PreviewResult {
 }
 
 /** Each prompt belongs to a step; a prompt is only relevant while its step runs. */
-const PROMPT_KEYS: { key: string; label: string; file: string; step: FlagKey | "enable_ocr" }[] = [
+type StepKey = FlagKey | "enable_ocr" | "vision_extraction";
+
+/** Steps that vision extraction answers in one call; their text prompts are not used then. */
+const VISION_STEPS: StepKey[] = [
+  "generate_titles",
+  "generate_tags",
+  "generate_correspondents",
+  "generate_document_types",
+  "generate_created_date",
+];
+
+const PROMPT_KEYS: { key: string; label: string; file: string; step: StepKey }[] = [
   { key: "title_prompt", label: "Title", file: "title_prompt.tmpl", step: "generate_titles" },
   { key: "tag_prompt", label: "Tags", file: "tag_prompt.tmpl", step: "generate_tags" },
   { key: "correspondent_prompt", label: "Correspondent", file: "correspondent_prompt.tmpl", step: "generate_correspondents" },
@@ -95,6 +109,7 @@ const PROMPT_KEYS: { key: string; label: string; file: string; step: FlagKey | "
   { key: "date_prompt", label: "Created date", file: "created_date_prompt.tmpl", step: "generate_created_date" },
   { key: "custom_field_prompt", label: "Custom fields", file: "custom_field_prompt.tmpl", step: "generate_custom_fields" },
   { key: "ocr_prompt", label: "OCR", file: "ocr_prompt.tmpl", step: "enable_ocr" },
+  { key: "vision_prompt", label: "Vision extraction", file: "vision_extraction_prompt.tmpl", step: "vision_extraction" },
 ];
 
 const FLAG_KEYS: { key: FlagKey; label: string }[] = [
@@ -541,8 +556,14 @@ const WorkflowEditor: React.FC<WorkflowEditorProps> = ({
 
   // Only steps that actually run need a prompt; the others are hidden to keep
   // the editor small. An own prompt of a hidden step is kept, not deleted.
-  const stepRuns = (step: FlagKey | "enable_ocr") =>
-    step === "enable_ocr" ? !!wf.enable_ocr : (wf[step] ?? defaults?.generate[step] ?? true);
+  const visionOn = wf.vision_extraction ?? defaults?.vision_extraction ?? false;
+  const flagRuns = (step: FlagKey) => wf[step] ?? defaults?.generate[step] ?? true;
+  const stepRuns = (step: StepKey) =>
+    step === "enable_ocr"
+      ? !!wf.enable_ocr
+      : step === "vision_extraction"
+        ? visionOn && VISION_STEPS.some((s) => flagRuns(s as FlagKey))
+        : flagRuns(step) && !(visionOn && VISION_STEPS.includes(step));
   const fieldsIncomplete = ownFields && (wf.custom_field_ids?.length ?? 0) === 0 && stepRuns("generate_custom_fields");
   const canSave = !!wf.trigger_tag.trim() && !triggerError && !completionError && !fieldsIncomplete;
   const visiblePrompts = PROMPT_KEYS.filter((p) => stepRuns(p.step));
@@ -654,6 +675,19 @@ const WorkflowEditor: React.FC<WorkflowEditorProps> = ({
             onOwnChange={setOwnFields}
           />
         )}
+        <div className="space-y-1">
+          <StepToggle
+            label="Vision extraction (page images, one call)"
+            value={wf.vision_extraction}
+            inherited={defaults?.vision_extraction}
+            onChange={(v) => set("vision_extraction", v)}
+          />
+          <p className="px-1 text-xs text-muted">
+            {defaults && !defaults.vision_llm_configured
+              ? "No vision LLM configured (VISION_LLM_PROVIDER, VISION_LLM_MODEL)."
+              : "The vision LLM reads the page images and answers title, tags, correspondent, document type and date together; no OCR text needed. Custom fields still use the text LLM. Pages: VISION_EXTRACTION_LIMIT_PAGES."}
+          </p>
+        </div>
         <div className="rounded-md border border-line px-3 py-2">
           <label className="flex items-center justify-between gap-3">
             <span className="text-sm">
@@ -886,6 +920,7 @@ const WorkflowCard: React.FC<{
             <TagChip>{wf.trigger_tag}</TagChip>
             <span aria-hidden="true">→</span>
             {wf.enable_ocr && <span>OCR,</span>}
+            {wf.vision_extraction && <span>vision,</span>}
             <span>{steps.length > 0 ? steps.map((s) => s.label.toLowerCase()).join(", ") : "nothing"}</span>
             {completion && (
               <>

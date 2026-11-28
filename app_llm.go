@@ -155,9 +155,20 @@ func (app *App) getSuggestedTags(
 	response := textsanitize.StripReasoning(completion.Choices[0].Content)
 
 	suggestedTags := strings.Split(response, ",")
-	for i, tag := range suggestedTags {
-		suggestedTags[i] = strings.TrimSpace(tag)
+	return filterSuggestedTags(suggestedTags, availableTags, originalTags), nil
+}
+
+// filterSuggestedTags cleans the tags a model proposed: it trims them, merges
+// in the document's original tags, drops duplicates, maps names onto the
+// casing of existing tags and, unless CREATE_NEW_TAGS is on, drops tags that
+// do not exist. paperless-gpt's own tags never come back out as suggestions.
+// availableTags must already be free of system tags.
+func filterSuggestedTags(suggestedTags, availableTags, originalTags []string) []string {
+	cleaned := make([]string, 0, len(suggestedTags)+len(originalTags))
+	for _, tag := range suggestedTags {
+		cleaned = append(cleaned, strings.TrimSpace(tag))
 	}
+	suggestedTags = cleaned
 
 	// append the original tags to the suggested tags
 	suggestedTags = append(suggestedTags, originalTags...)
@@ -189,7 +200,7 @@ func (app *App) getSuggestedTags(
 		// processed those include the trigger tag paperless-gpt is reacting to.
 		// With CREATE_NEW_TAGS on, nothing else here would drop them, so a
 		// system tag would come back out as a "suggestion" and be re-applied.
-		return removeSystemTags(filteredTags), nil
+		return removeSystemTags(filteredTags)
 	}
 
 	filteredTags := []string{}
@@ -205,7 +216,7 @@ func (app *App) getSuggestedTags(
 	// Belt and braces: availableTags is already system-tag-free, so this only
 	// matters if that ever regresses. paperless-gpt applies its own tags
 	// through AddTags/RemoveTags, never through a suggestion.
-	return removeSystemTags(filteredTags), nil
+	return removeSystemTags(filteredTags)
 }
 
 // getSuggestedDocumentType generates a suggested document type for a document using the LLM.
@@ -763,7 +774,29 @@ func (app *App) generateSingleDocumentSuggestion(ctx context.Context, suggestion
 	var suggestedCustomFields []CustomFieldSuggestion
 	var err error
 
-	if suggestionRequest.GenerateTitles {
+	// Vision extraction answers title, tags, correspondent, document type and
+	// created date from the page images in one call; the text calls below
+	// are then skipped. Custom fields keep using the text path.
+	useVision := wantsVisionExtraction(suggestionRequest.Workflow) &&
+		(suggestionRequest.GenerateTitles || suggestionRequest.GenerateTags || suggestionRequest.GenerateCorrespondents ||
+			suggestionRequest.GenerateDocumentTypes || suggestionRequest.GenerateCreatedDate)
+	if useVision {
+		docLogger.Info("Using vision extraction (page images, one call)")
+		vision, visionErr := app.getVisionExtraction(ctx, doc, suggestionRequest, generationContext, docLogger, wfTemplate("vision_prompt", visionExtractionTemplate))
+		if visionErr != nil {
+			docLogger.Errorf("Vision extraction failed for document %d: %v", documentID, visionErr)
+			return DocumentSuggestion{}, fmt.Errorf("Document %d: %v", documentID, visionErr)
+		}
+		if suggestionRequest.GenerateTitles {
+			suggestedTitle = vision.Title
+		}
+		suggestedTags = vision.Tags
+		suggestedCorrespondent = vision.Correspondent
+		suggestedDocumentType = vision.DocumentType
+		suggestedCreatedDate = vision.CreatedDate
+	}
+
+	if suggestionRequest.GenerateTitles && !useVision {
 		suggestedTitle, err = app.getSuggestedTitle(ctx, content, suggestedTitle, docLogger, wfTemplate("title_prompt", titleTemplate))
 		if err != nil {
 			docLogger.Errorf("Error processing document %d: %v", documentID, err)
@@ -771,7 +804,7 @@ func (app *App) generateSingleDocumentSuggestion(ctx context.Context, suggestion
 		}
 	}
 
-	if suggestionRequest.GenerateTags {
+	if suggestionRequest.GenerateTags && !useVision {
 		suggestedTags, err = app.getSuggestedTags(ctx, content, suggestedTitle, generationContext.availableTagNames, doc.Tags, docLogger, wfTemplate("tag_prompt", tagTemplate))
 		if err != nil {
 			logger.Errorf("Error generating tags for document %d: %v", documentID, err)
@@ -779,7 +812,7 @@ func (app *App) generateSingleDocumentSuggestion(ctx context.Context, suggestion
 		}
 	}
 
-	if suggestionRequest.GenerateCorrespondents {
+	if suggestionRequest.GenerateCorrespondents && !useVision {
 		promptCorrespondents := filterCorrespondentsForPrompt(generationContext.availableCorrespondentNames, content, suggestedTitle, correspondentPromptLimit)
 		suggestedCorrespondent, err = app.getSuggestedCorrespondent(ctx, content, suggestedTitle, promptCorrespondents, correspondentBlackList, wfTemplate("correspondent_prompt", correspondentTemplate))
 		if err != nil {
@@ -788,7 +821,7 @@ func (app *App) generateSingleDocumentSuggestion(ctx context.Context, suggestion
 		}
 	}
 
-	if suggestionRequest.GenerateDocumentTypes {
+	if suggestionRequest.GenerateDocumentTypes && !useVision {
 		if len(generationContext.availableDocumentTypeNames) == 0 {
 			docLogger.Debug("Document type generation is enabled, but no document types are available in paperless-ngx.")
 		} else {
@@ -800,7 +833,7 @@ func (app *App) generateSingleDocumentSuggestion(ctx context.Context, suggestion
 		}
 	}
 
-	if suggestionRequest.GenerateCreatedDate {
+	if suggestionRequest.GenerateCreatedDate && !useVision {
 		suggestedCreatedDate, err = app.getSuggestedCreatedDate(ctx, content, docLogger, wfTemplate("date_prompt", createdDateTemplate))
 		if err != nil {
 			log.Errorf("Error generating createdDate for document %d: %v", documentID, err)

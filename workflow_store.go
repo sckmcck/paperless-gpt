@@ -43,6 +43,7 @@ var workflowPromptFiles = map[string]string{
 	"date_prompt":          "created_date_prompt.tmpl",
 	"custom_field_prompt":  "custom_field_prompt.tmpl",
 	"ocr_prompt":           "ocr_prompt.tmpl",
+	"vision_prompt":        "vision_extraction_prompt.tmpl",
 }
 
 // workflowIDPattern keeps IDs usable as a directory name and in URLs, and
@@ -64,6 +65,7 @@ type workflowFile struct {
 	GenerateCustomFields   *bool  `json:"generate_custom_fields,omitempty"`
 	EnableOCR              *bool  `json:"enable_ocr,omitempty"`
 	OCRLimitPages          *int   `json:"ocr_limit_pages,omitempty"`
+	VisionExtraction       *bool  `json:"vision_extraction,omitempty"`
 	CustomFieldIDs         []int  `json:"custom_field_ids,omitempty"`
 }
 
@@ -294,6 +296,7 @@ func readWorkflowDir(dir string) (WorkflowConfig, error) {
 		GenerateCustomFields:   f.GenerateCustomFields,
 		EnableOCR:              f.EnableOCR,
 		OCRLimitPages:          f.OCRLimitPages,
+		VisionExtraction:       f.VisionExtraction,
 		CustomFieldIDs:         f.CustomFieldIDs,
 	}
 	if wf.TriggerTag == "" {
@@ -335,6 +338,7 @@ func writeWorkflowDir(dir string, wf WorkflowConfig) error {
 		GenerateCustomFields:   wf.GenerateCustomFields,
 		EnableOCR:              wf.EnableOCR,
 		OCRLimitPages:          wf.OCRLimitPages,
+		VisionExtraction:       wf.VisionExtraction,
 		CustomFieldIDs:         wf.CustomFieldIDs,
 	}
 	var buf bytes.Buffer

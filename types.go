@@ -146,6 +146,11 @@ type WorkflowConfig struct {
 	// OCRLimitPages overrides the effective OCR page limit for this workflow.
 	// nil = use effective defaults (settings over env); 0 = no limit.
 	OCRLimitPages *int `json:"ocr_limit_pages,omitempty"`
+	// VisionExtraction, when true, sends the page images to the vision LLM
+	// and gets title, tags, correspondent, document type and created date
+	// back in one call, instead of one text call per field. nil inherits
+	// VISION_EXTRACTION_ENABLED. Custom fields still use the text path.
+	VisionExtraction *bool `json:"vision_extraction,omitempty"`
 	// Prompts maps prompt-file names (e.g. "title_prompt") to their template content.
 	// An absent key means the global default prompt is used.
 	// "ocr_prompt" overrides the OCR template when EnableOCR is true.

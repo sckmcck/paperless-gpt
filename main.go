@@ -98,15 +98,16 @@ var (
 	googleThinkingBudget          *int32 // Will be parsed from GOOGLEAI_THINKING_BUDGET
 
 	// Templates
-	titleTemplate         *template.Template
-	tagTemplate           *template.Template
-	correspondentTemplate *template.Template
-	documentTypeTemplate  *template.Template
-	createdDateTemplate   *template.Template
-	customFieldTemplate   *template.Template
-	ocrTemplate           *template.Template
-	adhocAnalysisTemplate *template.Template
-	templateMutex         sync.RWMutex
+	titleTemplate            *template.Template
+	tagTemplate              *template.Template
+	correspondentTemplate    *template.Template
+	documentTypeTemplate     *template.Template
+	createdDateTemplate      *template.Template
+	customFieldTemplate      *template.Template
+	ocrTemplate              *template.Template
+	adhocAnalysisTemplate    *template.Template
+	visionExtractionTemplate *template.Template
+	templateMutex            sync.RWMutex
 
 	// Server-side settings
 	settings            Settings
@@ -1220,6 +1221,10 @@ func loadTemplates() error {
 		return err
 	}
 	adhocAnalysisTemplate, err = loadTemplate("adhoc-analysis_prompt.tmpl")
+	if err != nil {
+		return err
+	}
+	visionExtractionTemplate, err = loadTemplate("vision_extraction_prompt.tmpl")
 	if err != nil {
 		return err
 	}

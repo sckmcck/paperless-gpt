@@ -128,5 +128,7 @@ var envRegistry = []EnvVar{
 	{Name: "VISION_LLM_MODEL", Category: "OCR", Secret: false, Default: "", Description: "Model name for LLM OCR (e.g. `minicpm-v`). Required if OCR_PROVIDER is `llm`."},
 	{Name: "VISION_LLM_PROVIDER", Category: "OCR", Secret: false, Default: "", Description: "AI backend for LLM OCR (`openai`, `ollama`, `mistral`, or `anthropic`). Required if OCR_PROVIDER is `llm`."},
 	{Name: "VISION_LLM_REQUESTS_PER_MINUTE", Category: "OCR", Secret: false, Default: "120", Description: "Maximum requests per minute for the Vision LLM. Useful for managing API costs or local LLM load."},
+	{Name: "VISION_EXTRACTION_ENABLED", Category: "Tags & automation", Secret: false, Default: "false", Description: "Get title, tags, correspondent, document type and created date from the page images in one vision LLM call (no OCR text needed). Needs `VISION_LLM_PROVIDER` and `VISION_LLM_MODEL`. Workflows can override it with their own vision extraction setting. Custom fields still use the text LLM."},
+	{Name: "VISION_EXTRACTION_LIMIT_PAGES", Category: "Tags & automation", Secret: false, Default: "3", Description: "How many pages vision extraction sends to the vision LLM (`0` = all pages)."},
 	{Name: "VISION_LLM_TEMPERATURE", Category: "OCR", Secret: false, Default: "", Description: "Sampling temperature for Vision OCR generation. Lower is more deterministic. Important: For OpenAI GPT-5 it must be explicitly set to `1.0`."},
 }

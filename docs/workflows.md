@@ -35,6 +35,7 @@ Each workflow card shows how many documents are currently waiting for it.
 | **Completion tag** | Added after successful processing, **instead of** `AUTO_TAG_COMPLETE`. Leave it empty to get `AUTO_TAG_COMPLETE`. |
 | **Steps** | Title, tags, correspondent, document type, created date, custom fields. Each one is Default, On or Off. |
 | **Custom fields** | Which custom fields the workflow fills: the selection from Settings, or its own, e.g. only *Gross pay* and *Net pay* for payslips. Shown when the custom fields step runs. |
+| **Vision extraction** | Default, On or Off (Default follows `VISION_EXTRACTION_ENABLED`). On: the vision LLM looks at the page images and answers title, tags, correspondent, document type and created date in **one** call, with the `vision_extraction_prompt.tmpl` prompt; the separate text prompts for those steps are not used. The answer is checked like the text path's (existing tags only unless `CREATE_NEW_TAGS`, document types from the list, YYYY-MM-DD dates). No OCR text is needed, so OCR can stay off. Custom fields still use the text LLM. Needs `VISION_LLM_PROVIDER` and `VISION_LLM_MODEL`; `VISION_EXTRACTION_LIMIT_PAGES` (default 3) sets how many pages are sent. |
 | **OCR** | Run OCR before generating metadata, with its own page limit and, for the LLM OCR provider, its own OCR prompt. |
 | **Prompts** | Your own version of any prompt. Prompts you leave empty use the global ones from Settings. |
 

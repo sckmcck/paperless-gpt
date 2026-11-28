@@ -182,6 +182,8 @@ func (app *App) workflowDefaultsHandler(c *gin.Context) {
 		"storage_dir":                   workflows.dir,
 		"ocr_enabled":                   app.isOcrEnabled(),
 		"ocr_prompt_override_supported": app.ocrProvider != nil && app.ocrSupportsPromptOverride(),
+		"vision_extraction":             visionExtractionEnabled(),
+		"vision_llm_configured":         app.VisionLLM != nil,
 		"generate": gin.H{
 			"generate_titles":         base.GenerateTitles,
 			"generate_tags":           base.GenerateTags,
@@ -237,6 +239,9 @@ func normalizeWorkflow(wf WorkflowConfig) WorkflowConfig {
 // workflows: prompts and OCR settings.
 func (app *App) validateWorkflowConfig(wf WorkflowConfig) error {
 	if err := validatePromptTemplates(wf); err != nil {
+		return err
+	}
+	if err := validateWorkflowVisionConfig(app, wf); err != nil {
 		return err
 	}
 	return validateWorkflowOCRConfig(app, wf)
